@@ -234,7 +234,9 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
 
     // 5. Multi-scale Realistic Milky Way locked to exact J2000 Equatorial frame
     float nightDarkness = smoothstep(-0.10, -0.26, sunAlt);
-    float bortleClear = clamp(1.0 - (uBortle - 1.0) / 7.2, 0.0, 1.0);
+    float bortleEye = pow(clamp(1.0 - (uBortle - 1.0) / 5.4, 0.0, 1.0), 1.35);
+    float bortlePhoto = pow(clamp(1.0 - (uBortle - 1.0) / 7.2, 0.0, 1.0), 1.15);
+    float bortleClear = mix(bortleEye, bortlePhoto, uExposureBoost);
     // Moonlit sky and bright horizon light domes locally wash out the Milky Way
     float localMoonSuppression = 1.0 - clamp(moonWash * 4.2, 0.0, 0.92);
     float localLpSuppression = 1.0 - clamp(lpIntensity * lpHeight * 2.4, 0.0, 0.92);
@@ -247,10 +249,18 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       vec3 mwMeasured = vec3(0.0);
       if (uMwMix > 0.001) {
         vec3 t = texture2D(uMwTex, milkyWayUv(eqDir)).rgb;
-        vec3 lin = pow(t, vec3(2.2)) * 2.1;            // undo the asinh/display stretch (approx.)
+        vec3 lin = max(pow(t, vec3(2.2)) - vec3(0.0025), vec3(0.0)) * 1.45;
+        float gL = atan(dot(eqDir, uGalEastEq), dot(eqDir, uGalCoreEq));
+        float gB = asin(clamp(dot(eqDir, uGalPoleEq), -1.0, 1.0));
+        float fineGrain = clamp(
+          0.78 + 0.32 * noise2(vec2(gL * 95.0, gB * 95.0)) + 0.16 * noise2(vec2(gL * 240.0, gB * 240.0)),
+          0.72,
+          1.24
+        );
+        lin *= fineGrain;
         float L = dot(lin, vec3(0.2126, 0.7152, 0.0722));
         // Eye: rod vision — silvery blue-grey, slight contrast lift so the Great Rift reads naturally
-        vec3 eyeCol = vec3(0.86, 0.92, 1.05) * pow(max(L, 0.0), 1.12) * 0.86;
+        vec3 eyeCol = vec3(0.84, 0.90, 1.02) * pow(max(L, 0.0), 1.22) * 0.78;
         // Photo: long exposure — saturated, warm core, faint H-alpha where red exceeds green
         vec3 sat = max(mix(vec3(L), lin, 1.55), 0.0);
         float coreW = smoothstep(0.25, 1.0, L);

@@ -195,8 +195,8 @@ async function main() {
   const stride = 7;
   const sampleY = new Float32Array(Math.floor(n / stride));
   for (let i = 0, j = 0; j < sampleY.length; i += stride, j++) sampleY[j] = Y[i];
-  const black = percentile(sampleY, isHdr ? 0.01 : 0.02);
-  const white = percentile(sampleY, isHdr ? 0.9997 : 0.9995);
+  const black = percentile(sampleY, isHdr ? 0.01 : 0.35);
+  const white = percentile(sampleY, 0.9997);
   const K = 9;
   const norm = Math.asinh(K);
   console.log(
@@ -210,7 +210,7 @@ async function main() {
   for (let i = 0; i < n; i++) {
     const y = Y[i];
     const t = Math.max(0, (y - black) / Math.max(1e-12, white - black));
-    const s = isHdr ? Math.min(1, Math.asinh(K * t) / norm) : Math.min(1, Math.pow(t, 0.95));
+    const s = isHdr ? Math.min(1, Math.asinh(K * t) / norm) : Math.min(1, Math.pow(t, 1.18));
     const k = y > 1e-12 ? s / y : 0;
     // Gentle chroma preservation: blend toward the stretched grey for very faint pixels (sensor noise)
     const chroma = Math.min(1, t * 6);
@@ -228,7 +228,7 @@ async function main() {
   writeFileSync(ppmPath, ppm.subarray(0, o));
 
   mkdirSync(resolve('public/data'), { recursive: true });
-  let quality = Number(opt('quality', '80'));
+  let quality = Number(opt('quality', '86'));
   for (;;) {
     const r = spawnSync('cwebp', ['-quiet', '-q', String(quality), '-m', '6', '-sharp_yuv', '-metadata', 'none', ppmPath, '-o', OUT_FILE], {
       encoding: 'utf8'

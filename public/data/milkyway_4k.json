@@ -8,9 +8,9 @@
   "height": 2048,
   "stretch": {
     "kind": "linear-norm",
-    "blackPoint": 0.0004169790481682867,
-    "whitePoint": 0.30059313774108887
+    "blackPoint": 0.0022871985565871,
+    "whitePoint": 0.3514042794704437
   },
-  "webpQuality": 80,
-  "generated": "2026-11-28T14:01:15.299Z"
+  "webpQuality": 86,
+  "generated": "2026-11-28T14:12:36.391Z"
 }
