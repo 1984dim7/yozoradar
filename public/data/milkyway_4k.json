@@ -1,0 +1,16 @@
+{
+  "source": "NASA/Goddard Space Flight Center Scientific Visualization Studio, Deep Star Maps 2020 (SVS 4851). Public domain.",
+  "sourceUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/1/15/Deep_Star_Maps_2020_%E2%80%93_Milkyway_2020_64k_gal.jpg/3840px-Deep_Star_Maps_2020_%E2%80%93_Milkyway_2020_64k_gal.jpg",
+  "sourcePage": "https://svs.gsfc.nasa.gov/4851",
+  "sourceFrame": "galactic",
+  "projection": "plate carree, J2000/ICRF equatorial, centre RA 0h, RA increases to the left, top = Dec +90",
+  "width": 4096,
+  "height": 2048,
+  "stretch": {
+    "kind": "linear-norm",
+    "blackPoint": 0.0004169790481682867,
+    "whitePoint": 0.30059313774108887
+  },
+  "webpQuality": 80,
+  "generated": "2026-11-28T14:01:15.299Z"
+}

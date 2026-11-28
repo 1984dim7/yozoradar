@@ -90,12 +90,14 @@ function loadAllRecords(dataDir) {
         const hourKey = Math.round(Date.parse(rec.capturedAtUtc) / 3600_000);
         const key = `${rec.siteId}:${hourKey}`;
         // Prefer 'live' records (which have leads + metar) over 'backfill',
-        // and prefer backfill records that include METAR over older metar:null backfill records.
+        // prefer backfill records that include METAR over older metar:null backfill records,
+        // and prefer same-source records that include live skycam optical features.
         const prev = dedup.get(key);
         const shouldReplace =
           !prev ||
           (prev.source === 'backfill' && rec.source === 'live') ||
-          (prev.source === 'backfill' && rec.source === 'backfill' && !prev.metar && Boolean(rec.metar));
+          (prev.source === 'backfill' && rec.source === 'backfill' && !prev.metar && Boolean(rec.metar)) ||
+          (prev.source === rec.source && !prev.skycam?.available && Boolean(rec.skycam?.available));
         if (shouldReplace) {
           dedup.set(key, rec);
         }
@@ -128,6 +130,10 @@ function main() {
   const satY = [];
   const metarX = [];
   const metarY = [];
+  const camTextureX = [];
+  const camTextureY = [];
+  const camSunsetX = [];
+  const camSunsetY = [];
 
   for (const r of records) {
     const snapshots = [
@@ -146,9 +152,12 @@ function main() {
       const truthRec = truthMap.get(`${r.siteId}:${targetHourKey}`);
       if (!truthRec) continue;
 
+      const isMountain = truthRec.terrain === 'mountain' ? 1 : 0;
+      const isCoastal = truthRec.terrain === 'coastal' || truthRec.terrain === 'island' ? 1 : 0;
+      const irVal = truthRec.satellite?.available ? truthRec.satellite.irMean : 0.5;
+      const sunAltDeg = truthRec.sunAltDeg ?? 0;
+
       if (truthRec.satellite?.available) {
-        const isMountain = truthRec.terrain === 'mountain' ? 1 : 0;
-        const isCoastal = truthRec.terrain === 'coastal' || truthRec.terrain === 'island' ? 1 : 0;
         satX.push([
           1,
           snap.cloudLow / 100,
@@ -156,7 +165,7 @@ function main() {
           snap.cloudHigh / 100,
           snap.humidity / 100,
           (snap.temperatureC ?? 12) / 40,
-          (truthRec.sunAltDeg ?? 0) / 90,
+          sunAltDeg / 90,
           leadH / 24,
           isMountain,
           isCoastal
@@ -165,7 +174,6 @@ function main() {
       }
 
       if (truthRec.metar && typeof truthRec.metar.cloudFrac === 'number') {
-        const irVal = truthRec.satellite?.available ? truthRec.satellite.irMean : 0.5;
         metarX.push([
           1,
           snap.cloudLow / 100,
@@ -177,6 +185,37 @@ function main() {
         ]);
         metarY.push(truthRec.metar.cloudFrac);
       }
+
+      const cam = truthRec.skycam;
+      if (cam?.available) {
+        if (sunAltDeg >= -4 && typeof cam.cloudTextureContrast === 'number') {
+          camTextureX.push([
+            1,
+            snap.cloudLow / 100,
+            snap.cloudMid / 100,
+            snap.cloudHigh / 100,
+            snap.humidity / 100,
+            (snap.temperatureC ?? 12) / 40,
+            sunAltDeg / 90,
+            irVal,
+            isMountain,
+            isCoastal
+          ]);
+          camTextureY.push(cam.cloudTextureContrast);
+        }
+        if (sunAltDeg >= -10 && sunAltDeg <= 18 && typeof cam.sunsetVividness === 'number') {
+          camSunsetX.push([
+            1,
+            snap.cloudLow / 100,
+            snap.cloudMid / 100,
+            snap.cloudHigh / 100,
+            snap.humidity / 100,
+            sunAltDeg / 90,
+            irVal
+          ]);
+          camSunsetY.push(cam.sunsetVividness);
+        }
+      }
     }
   }
 
@@ -184,7 +223,9 @@ function main() {
     trainedAtUtc: new Date().toISOString(),
     uniqueObservations: records.length,
     satelliteIrModel: null,
-    metarSkyModel: null
+    metarSkyModel: null,
+    skycamCloudTextureModel: null,
+    skycamSunsetVividnessModel: null
   };
 
   if (satX.length >= 20) {
@@ -218,6 +259,37 @@ function main() {
     };
   }
 
+  if (camTextureX.length >= 20) {
+    const weights = fitRidge(camTextureX, camTextureY, 0.15);
+    output.skycamCloudTextureModel = {
+      samplePairs: camTextureX.length,
+      features: [
+        'intercept',
+        'cloudLow',
+        'cloudMid',
+        'cloudHigh',
+        'humidity',
+        'tempNorm',
+        'sunAltNorm',
+        'satIrMean',
+        'isMountain',
+        'isCoastalOrIsland'
+      ],
+      weights: weights.map((v) => Number(v.toFixed(6))),
+      metrics: evaluateMetrics(camTextureX, camTextureY, weights)
+    };
+  }
+
+  if (camSunsetX.length >= 20) {
+    const weights = fitRidge(camSunsetX, camSunsetY, 0.15);
+    output.skycamSunsetVividnessModel = {
+      samplePairs: camSunsetX.length,
+      features: ['intercept', 'cloudLow', 'cloudMid', 'cloudHigh', 'humidity', 'sunAltNorm', 'satIrMean'],
+      weights: weights.map((v) => Number(v.toFixed(6))),
+      metrics: evaluateMetrics(camSunsetX, camSunsetY, weights)
+    };
+  }
+
   const outDir = join(__dirname, 'output');
   mkdirSync(outDir, { recursive: true });
   const outFile = join(outDir, 'cloud_calibration.json');
@@ -239,6 +311,22 @@ function main() {
     );
   } else {
     console.log(`  • METAR Sky Model: ${metarX.length} pairs (need >= 20 to fit)`);
+  }
+  if (output.skycamCloudTextureModel) {
+    const m = output.skycamCloudTextureModel.metrics;
+    console.log(
+      `  • Skycam Cloud Texture Model (${output.skycamCloudTextureModel.samplePairs} pairs): MAE=${m.mae}, RMSE=${m.rmse}, R2=${m.r2}`
+    );
+  } else {
+    console.log(`  • Skycam Cloud Texture Model: ${camTextureX.length} pairs (need >= 20 to fit)`);
+  }
+  if (output.skycamSunsetVividnessModel) {
+    const m = output.skycamSunsetVividnessModel.metrics;
+    console.log(
+      `  • Skycam Sunset Vividness Model (${output.skycamSunsetVividnessModel.samplePairs} pairs): MAE=${m.mae}, RMSE=${m.rmse}, R2=${m.r2}`
+    );
+  } else {
+    console.log(`  • Skycam Sunset Vividness Model: ${camSunsetX.length} pairs (need >= 20 to fit)`);
   }
 }
 

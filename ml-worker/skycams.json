@@ -1,0 +1,189 @@
+[
+  {
+    "id": "mlit-yamanakako",
+    "siteId": "yamanakako-fuji",
+    "name": "MLIT Route 138 Lake Yamanaka",
+    "url": "https://www.ktr.mlit.go.jp/koufu/livecamera/CCTV/26/Camera.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.08,
+    "skyCropBottom": 0.45
+  },
+  {
+    "id": "fuji-city-cam",
+    "siteId": "fuji-goko-mot",
+    "name": "Fuji City Mt. Fuji Livecam",
+    "url": "https://www2.city.fuji.shizuoka.jp/livehistory/i/i.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.50
+  },
+  {
+    "id": "mlit-fujigoko",
+    "siteId": "nobeyama",
+    "name": "MLIT Fuji Five Lakes",
+    "url": "https://www.ktr.mlit.go.jp/koufu/livecamera/CCTV/27/Camera.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.08,
+    "skyCropBottom": 0.45
+  },
+  {
+    "id": "mlit-kofu-10",
+    "siteId": "kofu-basin",
+    "name": "MLIT Kofu Basin 10",
+    "url": "https://www.ktr.mlit.go.jp/koufu/livecamera/CCTV/10/Camera.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.08,
+    "skyCropBottom": 0.45
+  },
+  {
+    "id": "mlit-koufu-01",
+    "siteId": "matsumoto",
+    "name": "MLIT Kofu Route 20 (01)",
+    "url": "https://www.ktr.mlit.go.jp/koufu/livecamera/CCTV/01/Camera.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.08,
+    "skyCropBottom": 0.45
+  },
+  {
+    "id": "mlit-koufu-05",
+    "siteId": "achi-nagano",
+    "name": "MLIT Kofu Area (05)",
+    "url": "https://www.ktr.mlit.go.jp/koufu/livecamera/CCTV/05/Camera.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.08,
+    "skyCropBottom": 0.45
+  },
+  {
+    "id": "mlit-koufu-20",
+    "siteId": "norikura",
+    "name": "MLIT Kofu Area (20)",
+    "url": "https://www.ktr.mlit.go.jp/koufu/livecamera/CCTV/20/Camera.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.08,
+    "skyCropBottom": 0.45
+  },
+  {
+    "id": "mlit-koufu-30",
+    "siteId": "shiga-kogen",
+    "name": "MLIT Kofu Area (30)",
+    "url": "https://www.ktr.mlit.go.jp/koufu/livecamera/CCTV/30/Camera.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.08,
+    "skyCropBottom": 0.45
+  },
+  {
+    "id": "usgs-maunaloa-m1",
+    "siteId": "mauna-kea",
+    "name": "USGS Mauna Loa North Rim (M1)",
+    "url": "https://volcanoes.usgs.gov/cams/M1cam/images/M.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.46
+  },
+  {
+    "id": "usgs-kilauea-k2",
+    "siteId": "haleakala",
+    "name": "USGS Kilauea Halemaumau (K2)",
+    "url": "https://volcanoes.usgs.gov/cams/K2cam/images/M.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.46
+  },
+  {
+    "id": "usgs-kilauea-kw",
+    "siteId": "honolulu-diamond",
+    "name": "USGS Kilauea West Rim (KW)",
+    "url": "https://volcanoes.usgs.gov/cams/KWcam/images/M.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.46
+  },
+  {
+    "id": "hpwren-wilson",
+    "siteId": "los-angeles",
+    "name": "HPWREN Mt. Wilson West",
+    "url": "https://hpwren.ucsd.edu/cameras/L/wilson-w-mobo-c.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "hpwren-blackmtn",
+    "siteId": "joshua-tree",
+    "name": "HPWREN Black Mountain North",
+    "url": "https://hpwren.ucsd.edu/cameras/L/bm-n-mobo-c.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "hpwren-otay",
+    "siteId": "death-valley",
+    "name": "HPWREN Otay Mountain East",
+    "url": "https://hpwren.ucsd.edu/cameras/L/om-e-mobo-c.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "hpwren-mlo",
+    "siteId": "big-sur",
+    "name": "HPWREN Mt. Laguna North",
+    "url": "https://hpwren.ucsd.edu/cameras/L/mlo-n-mobo-c.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "hpwren-lp",
+    "siteId": "san-francisco",
+    "name": "HPWREN Lyons Peak North",
+    "url": "https://hpwren.ucsd.edu/cameras/L/lp-n-mobo-c.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "hpwren-bh",
+    "siteId": "sedona-az",
+    "name": "HPWREN Boucher Hill North",
+    "url": "https://hpwren.ucsd.edu/cameras/L/bh-n-mobo-c.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "nps-rainier",
+    "siteId": "mount-rainier",
+    "name": "NPS Mt. Rainier Mountain Cam",
+    "url": "https://www.nps.gov/webcams-mora/mountain.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "geonet-tongariro",
+    "siteId": "lake-tekapo",
+    "name": "GeoNet Mt. Tongariro NZ",
+    "url": "https://images.geonet.org.nz/volcano/cameras/latest/tongariro.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "geonet-taranaki",
+    "siteId": "queenstown-nz",
+    "name": "GeoNet Mt. Taranaki NZ",
+    "url": "https://images.geonet.org.nz/volcano/cameras/latest/taranaki.jpg",
+    "kind": "horizon",
+    "skyCropTop": 0.05,
+    "skyCropBottom": 0.48
+  },
+  {
+    "id": "gtc-lapalma-allsky",
+    "siteId": "la-palma",
+    "name": "Gran Telescopio Canarias All-Sky",
+    "url": "https://www.gtc.iac.es/multimedia/netcam/camaraAllSky.jpg",
+    "kind": "allsky"
+  }
+]

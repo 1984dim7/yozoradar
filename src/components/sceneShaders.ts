@@ -191,6 +191,61 @@ export const ATMOSPHERE_GLSL = /* glsl */ `
   }
 `;
 
+/**
+ * Free-move parallax for the depth-compressed far field. A vertex at real offset P_real is drawn at
+ * P_real * s (s = scene radius / real distance). Shifting it by camOffset * (1 - s) makes
+ * (P_scene' - cam) = s * (P_real - cam), i.e. EXACTLY the real direction seen from the moved eye.
+ * Near-field geometry (s = 1) is untouched, so buildings and roads keep true 1:1 parallax.
+ */
+export const FAR_FIELD_SHIFT_GLSL = /* glsl */ `
+  vec3 farFieldShift(vec3 worldPos, float s) {
+    return worldPos + vec3(cameraPosition.x, cameraPosition.y, cameraPosition.z) * (1.0 - clamp(s, 0.0, 1.0));
+  }
+`;
+
+/** Ground-map sampler (Canvas2D runtime texture, see groundMap.ts) shared by terrain and roads */
+export const GROUND_MAP_GLSL = /* glsl */ `
+  uniform sampler2D uGroundMap;
+  uniform float uHasGroundMap;
+  uniform float uGroundMapHalf;
+  vec4 sampleGroundMap(vec2 rp) {
+    vec2 uv = rp / (2.0 * uGroundMapHalf) + 0.5;
+    if (uHasGroundMap < 0.5 || uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return vec4(0.0);
+    return texture2D(uGroundMap, uv);
+  }
+`;
+
+/**
+ * Shared ground irradiance (sun + sky hemisphere + moon + light-pollution spill), used by the terrain
+ * and the road surfaces so asphalt, paving and soil sit in exactly the same light.
+ */
+export const GROUND_LIGHT_GLSL = /* glsl */ `
+  uniform float uNight;
+  vec3 groundIrradiance(vec3 n, vec3 eyeDir, float elev, float spill) {
+    vec3 L = normalize(uSunDir);
+    // Peaks see the sun after it has set for the valley: dip of the local horizon ~ sqrt(2h/R)
+    float peakDip = sqrt(2.0 * max(elev - uObsElevM, 0.0) / 6371000.0);
+    float sunAltLocal = L.y + peakDip;
+    float sunVis = smoothstep(-0.03, 0.025, sunAltLocal);
+    float golden = 1.0 - smoothstep(0.0, 0.30, sunAltLocal);
+    vec3 sunCol = mix(vec3(1.0, 0.93, 0.84), vec3(1.0, 0.36, 0.17), golden);
+    sunCol = mix(sunCol, vec3(1.0, 0.30, 0.34), (1.0 - smoothstep(-0.02, 0.012, sunAltLocal)) * 0.6); // alpenglow
+    float sunI = mix(1.15, 3.0, smoothstep(0.02, 0.5, sunAltLocal)) * sunVis * (1.0 - 0.72 * uCloudCover);
+    float ndl = dot(n, L);
+    float diffuse = mix(max(ndl, 0.0), max((ndl + 0.18) / 1.18, 0.0), 0.22);
+    vec3 direct = sunCol * sunI * diffuse;
+    // Hemispheric sky ambient (zenith side + bright horizon side)
+    vec3 skyAmb = atmoSkyColor(normalize(vec3(n.x * 0.6, 1.0, n.z * 0.6))) * 0.55
+      + atmoSkyColor(vec3(eyeDir.x + n.x, 0.06, eyeDir.z + n.z)) * 0.45;
+    vec3 ambient = skyAmb * (0.50 + 0.42 * n.y) * 0.95;
+    vec3 M = normalize(uMoonDir);
+    float moonVis = smoothstep(-0.02, 0.10, M.y) * pow(clamp(uMoonIllum, 0.0, 1.0), 2.0) * (1.0 - 0.7 * uCloudCover);
+    vec3 moonLight = vec3(0.44, 0.52, 0.72) * 0.11 * moonVis * max(dot(n, M), 0.0);
+    vec3 lpSpill = vec3(0.020, 0.015, 0.010) * clamp((uBortle - 2.0) / 7.0, 0.0, 1.0) * uNight * (0.35 + 0.65 * spill);
+    return direct + ambient + moonLight + lpSpill;
+  }
+`;
+
 export const TERRAIN_VERTEX_SHADER = /* glsl */ `
   attribute vec3 aNormal;
   attribute vec4 aReal; // real xEast, zSouth, distance (m), elevation (m)
@@ -199,8 +254,11 @@ export const TERRAIN_VERTEX_SHADER = /* glsl */ `
   varying vec3 vNormal;
   varying vec4 vReal;
   varying float vWater;
+  ${FAR_FIELD_SHIFT_GLSL}
   void main() {
     vec4 wp = modelMatrix * vec4(position, 1.0);
+    float s = aReal.z > 1.0 ? length(position.xz) / aReal.z : 1.0;
+    wp.xyz = farFieldShift(wp.xyz, s);
     vWorldPos = wp.xyz;
     vNormal = aNormal;
     vReal = aReal;
@@ -211,7 +269,6 @@ export const TERRAIN_VERTEX_SHADER = /* glsl */ `
 
 export const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
-  uniform float uNight;
   uniform float uHasBuildings;
   uniform float uSnowLineM;
   uniform float uTreeLineM;
@@ -222,13 +279,78 @@ export const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
 
   ${SHARED_NOISE_GLSL}
   ${ATMOSPHERE_GLSL}
+  ${GROUND_LIGHT_GLSL}
+  ${GROUND_MAP_GLSL}
+
+  /**
+   * Close-range ground (walkable plate): concrete paving with joints in town, grass / soil / pebbles
+   * in nature. Every high-frequency term fades with the pixel footprint fp (m) so nothing shimmers;
+   * the faded value is the term's mean, so the far plate keeps the same average colour.
+   */
+  vec3 nearGround(vec2 rp, float fp, float paved, inout vec3 n) {
+    float lod1 = 1.0 - smoothstep(0.08, 0.5, fp);   // decimetre detail
+    float lod2 = 1.0 - smoothstep(0.015, 0.07, fp); // centimetre detail
+
+    // --- Paving: 0.9 m concrete slabs, grout joints, per-slab tint, grit, stains ---
+    vec2 su = rp / 0.9;
+    vec2 cell = floor(su);
+    vec2 f = fract(su);
+    vec2 aa = fwidth(su) + 1e-4;
+    float jw = 0.02;
+    float slab = smoothstep(jw - aa.x, jw + aa.x, f.x) * smoothstep(jw - aa.x, jw + aa.x, 1.0 - f.x)
+      * smoothstep(jw - aa.y, jw + aa.y, f.y) * smoothstep(jw - aa.y, jw + aa.y, 1.0 - f.y);
+    float jointFade = 1.0 - smoothstep(0.03, 0.14, fp);
+    float joint = mix(jw * 4.0, 1.0 - slab, jointFade);
+    float slabTint = mix(1.0, 0.9 + 0.2 * hash21(cell), jointFade);
+    float grit = mix(0.5, noise2(rp * 13.0), lod2);
+    float stain = fbm3(rp * 0.21 + 7.3);
+    vec3 concrete = vec3(0.050, 0.050, 0.048) * slabTint * (0.86 + 0.28 * grit) * (0.85 + 0.3 * stain) * (1.0 - 0.42 * joint);
+
+    // --- Nature: grass / soil patches, blades, pebbles ---
+    // Rotated fbm (no value-noise lattice) for patches, tufts and blade speckle
+    float soilMask = smoothstep(0.46, 0.66, fbm3(rp * 0.11 + 3.1) + (mix(0.5, fbm3(rp * 1.1 + 7.7), lod1) - 0.5) * 0.35);
+    float tufts = mix(0.5, fbm3(rp * 5.3 + 1.9), lod1);
+    float blades = mix(0.5, fbm3(rp * 37.0 + 4.4), lod2);
+    vec3 grass = vec3(0.025, 0.040, 0.018) * (0.78 + 0.44 * tufts) * (0.86 + 0.28 * blades) * (0.85 + 0.3 * fbm3(rp * 0.6));
+    grass = mix(grass, vec3(0.040, 0.040, 0.022), smoothstep(0.55, 0.8, fbm3(rp * 0.37 + 2.0)) * 0.5); // dry straw
+    vec3 soil = vec3(0.046, 0.037, 0.028) * (0.82 + 0.36 * mix(0.5, fbm3(rp * 4.1 + 5.5), lod1));
+    // Sparse gravel: irregular sizes, soil-toned, mostly where the soil shows through
+    vec2 pg = rp / 0.19;
+    vec2 pid = floor(pg);
+    vec2 pf = fract(pg) - 0.5;
+    vec2 poff = vec2(hash21(pid + 5.1), hash21(pid + 9.3)) - 0.5;
+    vec2 pd = pf - poff * 0.5;
+    float psize = mix(0.10, 0.26, hash21(pid + 3.3));
+    float pr = length(pd * vec2(1.0, mix(0.7, 1.3, hash21(pid + 8.8))));
+    float peb = step(mix(0.97, 0.86, soilMask), hash21(pid)) * (1.0 - smoothstep(psize * 0.7, psize, pr)) * lod2;
+    vec3 natural = mix(grass, soil, soilMask);
+    vec3 stone = mix(vec3(0.060, 0.056, 0.050), vec3(0.075, 0.072, 0.066), hash21(pid + 2.0));
+    natural = mix(natural, stone, peb * 0.85);
+
+    #ifndef LOW_POWER
+    // Micro relief: soil clods / grass tufts and pebble domes tilt the normal (lit by sun, moon, sky)
+    float e = 0.06;
+    float h0 = noise2(rp * 4.3) * 0.6 + noise2(rp * 15.0) * 0.4;
+    float hx = noise2((rp + vec2(e, 0.0)) * 4.3) * 0.6 + noise2((rp + vec2(e, 0.0)) * 15.0) * 0.4;
+    float hz = noise2((rp + vec2(0.0, e)) * 4.3) * 0.6 + noise2((rp + vec2(0.0, e)) * 15.0) * 0.4;
+    vec2 grad = vec2(hx - h0, hz - h0) / e;
+    float bumpAmt = mix(0.055, 0.012, paved) * lod1;
+    vec2 pebN = pd / max(psize, 0.05) * peb * 0.35;
+    n = normalize(n + vec3(-(grad.x * bumpAmt + pebN.x), 0.0, -(grad.y * bumpAmt + pebN.y)));
+    #endif
+
+    return mix(natural, concrete, paved);
+  }
 
   void main() {
     vec3 n = normalize(vNormal);
     vec2 rp = vReal.xy;
-    float dist = vReal.z;
     float elev = vReal.w;
-    vec3 eyeDir = normalize(vWorldPos);
+    vec3 toEye = vWorldPos - cameraPosition;
+    vec3 eyeDir = normalize(toEye);
+    // Real-world distance from the (possibly moved) eye: scene metres near, true metres far
+    vec3 relReal = vec3(rp.x - cameraPosition.x, (elev - uObsElevM) - cameraPosition.y, rp.y - cameraPosition.z);
+    float dist = max(mix(length(toEye), length(relReal), smoothstep(400.0, 900.0, vReal.z)), 0.5);
     float slope = 1.0 - n.y;
     // Approximate metres per screen pixel, used to fade detail before it aliases
     float pxM = max(dist, 1.0) * 0.0018;
@@ -251,7 +373,7 @@ export const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float lpAz = atmoGlow(azNorm);
     float bortleN = clamp((uBortle - 3.0) / 6.0, 0.0, 1.0);
     float lowland = (1.0 - smoothstep(uObsElevM + 60.0, uObsElevM + 520.0, elev)) * (1.0 - smoothstep(0.015, 0.07, slope));
-    float urban = clamp(lpAz * 1.25 + bortleN * 0.55, 0.0, 1.0) * lowland * smoothstep(500.0, 2500.0, dist);
+    float urban = clamp(lpAz * 1.25 + bortleN * 0.55, 0.0, 1.0) * lowland * smoothstep(500.0, 2500.0, vReal.z);
     alb = mix(alb, vec3(0.060, 0.060, 0.064) * (0.85 + 0.3 * nMid), urban * 0.85);
 
     // Snow: seasonal snowline, broken by noise, sliding off very steep faces
@@ -262,44 +384,38 @@ export const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     // Shoreline beach / mud flats
     alb = mix(alb, vec3(0.10, 0.092, 0.078), smoothstep(0.12, 0.5, vWater) * (1.0 - snow));
 
-    // Near-field urban / rural ground plate (OSM & PLATEAU buildings stand on it)
-    float nearW = 1.0 - smoothstep(380.0, 1100.0, dist);
+    // Near-field ground plate (OSM & PLATEAU buildings stand on it): paving / grass / soil detail
+    float nearW = 1.0 - smoothstep(380.0, 1100.0, vReal.z);
     float urbanBlend = clamp(max(uHasBuildings, (uBortle - 3.5) / 5.5), 0.0, 1.0);
-    float micro = 0.80 + 0.26 * fbm3(rp * 0.075) + 0.12 * mix(noise2(rp * 0.45), 0.5, smoothstep(0.4, 1.6, pxM));
-    vec3 albNear = mix(vec3(0.034, 0.046, 0.026), vec3(0.046, 0.048, 0.053), urbanBlend) * micro;
-    alb = mix(alb, albNear, nearW * (1.0 - smoothstep(0.2, 0.6, vWater)));
+    float ao = 1.0;
+    vec3 streetFill = vec3(0.0);
+    if (nearW > 0.001) {
+      vec4 gm = sampleGroundMap(rp);
+      float cityness = clamp((uBortle - 4.5) / 3.5, 0.0, 1.0) * uHasBuildings;
+      float paved = clamp(max(gm.g, gm.b * 0.9) + cityness * 0.55, 0.0, 1.0);
+      float fp = max(length(fwidth(rp)), 1e-3);
+      vec3 nDetail = n;
+      vec3 albNear = nearGround(rp, fp, paved, nDetail);
+      // Contact shadow at the foot of buildings + mild street-canyon sky occlusion
+      ao = 1.0 - 0.62 * smoothstep(0.06, 0.75, gm.r) - 0.12 * cityness * smoothstep(0.0, 0.3, gm.r);
+      // Street lamps / shop fronts spill onto sidewalks and plazas next to roads at night
+      float lampPower = clamp((uBortle - 2.0) / 5.5, 0.18, 1.0) * uNight;
+      // Street lamps fall off away from the kerb: strongest on the pavement margin, faint on plazas
+      float kerbSide = smoothstep(0.15, 0.85, gm.g);
+      streetFill = vec3(1.0, 0.80, 0.62) * (0.75 * kerbSide + 0.18 * gm.b + 0.10 * cityness) * lampPower * nearW
+        * (1.0 - smoothstep(250.0, 600.0, dist));
+      float wNear = nearW * (1.0 - smoothstep(0.2, 0.6, vWater));
+      alb = mix(alb, albNear * mix(1.0, 1.08, urbanBlend), wNear);
+      n = normalize(mix(n, nDetail, wNear * (1.0 - smoothstep(60.0, 220.0, dist))));
+    }
 
     // --- Lighting ---
-    vec3 L = normalize(uSunDir);
-    // Peaks see the sun after it has set for the valley: dip of the local horizon ~ sqrt(2h/R)
-    float peakDip = sqrt(2.0 * max(elev - uObsElevM, 0.0) / 6371000.0);
-    float sunAltLocal = L.y + peakDip;
-    float sunVis = smoothstep(-0.03, 0.025, sunAltLocal);
-    float golden = 1.0 - smoothstep(0.0, 0.30, sunAltLocal);
-    vec3 sunCol = mix(vec3(1.0, 0.93, 0.84), vec3(1.0, 0.36, 0.17), golden);
-    sunCol = mix(sunCol, vec3(1.0, 0.30, 0.34), (1.0 - smoothstep(-0.02, 0.012, sunAltLocal)) * 0.6); // alpenglow pink
-    float sunI = mix(1.15, 3.0, smoothstep(0.02, 0.5, sunAltLocal)) * sunVis * (1.0 - 0.72 * uCloudCover);
-    float ndl = dot(n, L);
-    float diffuse = mix(max(ndl, 0.0), max((ndl + 0.18) / 1.18, 0.0), 0.22);
-    vec3 direct = sunCol * sunI * diffuse;
-
-    // Hemispheric sky ambient with valley occlusion (concave/steep faces see less sky)
-    // (zenith-side + bright horizon-side sky, cos-weighted average of the visible hemisphere)
-    vec3 skyAmb = atmoSkyColor(normalize(vec3(n.x * 0.6, 1.0, n.z * 0.6))) * 0.55
-      + atmoSkyColor(vec3(eyeDir.x + n.x, 0.06, eyeDir.z + n.z)) * 0.45;
-    vec3 ambient = skyAmb * (0.50 + 0.42 * n.y) * 0.95;
-
-    // Moonlight (blue-shifted) + skyglow spill
-    vec3 M = normalize(uMoonDir);
-    float moonVis = smoothstep(-0.02, 0.10, M.y) * pow(clamp(uMoonIllum, 0.0, 1.0), 2.0) * (1.0 - 0.7 * uCloudCover);
-    vec3 moonLight = vec3(0.44, 0.52, 0.72) * 0.11 * moonVis * max(dot(n, M), 0.0);
-    vec3 lpSpill = vec3(0.020, 0.015, 0.010) * clamp((uBortle - 2.0) / 7.0, 0.0, 1.0) * uNight * (0.35 + 0.65 * max(urban, nearW * urbanBlend));
-
+    vec3 irr = groundIrradiance(n, eyeDir, elev, max(urban, nearW * urbanBlend));
     // Scene exposure: the sky dome is authored in display-referred units, so albedos above
     // (kept in a compact range) are scaled to read like a photo exposed for the sky.
     float photoGain = mix(1.0, 2.6, uExposureBoost * uNight);
     alb = mix(alb * 4.2, min(alb * 4.2, vec3(0.86)), snow);
-    vec3 lit = alb * (direct + ambient + moonLight + lpSpill) * photoGain;
+    vec3 lit = alb * (irr * ao + streetFill) * photoGain;
 
     // Distant city lights: hashed lamp cells, averaged once they shrink below a pixel
     float cityMask = urban * uNight * smoothstep(0.25, 0.75, lpAz + bortleN * 0.4);
@@ -324,12 +440,230 @@ export const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
+export const ROAD_VERTEX_SHADER = /* glsl */ `
+  attribute vec2 aUv;      // x = metres along the street, y = 0..1 across (0 = left of travel)
+  attribute float aMajor;
+  attribute float aWidth;  // carriageway width (m)
+  attribute vec2 aTangent; // unit travel direction (scene xz)
+  attribute vec2 aIx;      // along-distance of the previous / next junction
+  varying vec3 vWorldPos;
+  varying vec2 vUv;
+  varying float vMajor;
+  varying float vWidth;
+  varying vec2 vTangent;
+  varying vec2 vIx;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vUv = aUv;
+    vMajor = aMajor;
+    vWidth = aWidth;
+    vTangent = aTangent;
+    vIx = aIx;
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+/**
+ * Asphalt with aggregate micro-bump (band-limited), roughness / wetness variation reflecting the
+ * sky, the moon and the actual street lamps (GGX-like Beckmann lobes), Japanese-style road paint
+ * (centre / lane / edge lines, crosswalks and stop lines at junctions), and kerbed tiled sidewalks.
+ */
+export const ROAD_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  uniform vec3 uFogColor;
+  uniform float uWet;
+  varying vec3 vWorldPos;
+  varying vec2 vUv;
+  varying float vMajor;
+  varying float vWidth;
+  varying vec2 vTangent;
+  varying vec2 vIx;
+
+  ${SHARED_NOISE_GLSL}
+  ${ATMOSPHERE_GLSL}
+  ${GROUND_LIGHT_GLSL}
+  ${GROUND_MAP_GLSL}
+
+  float bandAA(float x, float a, float b, float aa) {
+    return smoothstep(a - aa, a + aa, x) * (1.0 - smoothstep(b - aa, b + aa, x));
+  }
+
+  float beckmann(float nDotH, float m) {
+    float c2 = max(nDotH * nDotH, 1e-4);
+    float m2 = m * m;
+    return exp(-(1.0 - c2) / (c2 * m2)) / (3.14159265 * m2 * c2 * c2);
+  }
+
+  void main() {
+    vec3 toEye = vWorldPos - cameraPosition;
+    float dist = length(toEye);
+    vec3 viewDir = toEye / max(dist, 1e-3);
+    vec2 xz = vWorldPos.xz;
+    float fp = max(length(fwidth(xz)), 1e-3);       // metres per pixel on the road surface
+    float lodFine = 1.0 - smoothstep(0.012, 0.05, fp);
+    float lodMid = 1.0 - smoothstep(0.05, 0.25, fp);
+
+    float W = vWidth;
+    float along = vUv.x;
+    float across = (vUv.y - 0.5) * W;                // signed metres from the centre line
+    float awAcross = fwidth(across) + 1e-4;
+    float awAlong = fwidth(along) + 1e-4;
+    float edgeIn = W * 0.5 - abs(across);            // metres in from the kerb line
+
+    // Sidewalks on wide streets (kerb + tiles), narrow lanes are paved edge-to-edge
+    float walkW = W >= 9.0 ? 1.8 : (W >= 6.5 ? 1.1 : 0.0);
+    float isWalk = walkW > 0.0 ? 1.0 - smoothstep(walkW - awAcross, walkW + awAcross, edgeIn) : 0.0;
+    float kerb = walkW > 0.0 ? bandAA(edgeIn, walkW - 0.16, walkW, awAcross) : 0.0;
+    float gutter = walkW > 0.0 ? bandAA(edgeIn, walkW, walkW + 0.35, awAcross) : bandAA(edgeIn, 0.0, 0.3, awAcross);
+
+    // --- Asphalt: aggregate speckle, repair patches, tyre polish in the wheel tracks ---
+    float g1 = mix(0.5, noise2(xz * 9.0), lodMid);
+    float g2 = mix(0.5, noise2(xz * 37.0), lodFine);
+    float patches = smoothstep(0.58, 0.66, fbm3(xz * 0.07 + 11.0));
+    float lanePos = fract((across + W) / max(W * 0.5, 2.5));
+    float wheelTrack = exp(-pow((lanePos - 0.28) / 0.08, 2.0)) + exp(-pow((lanePos - 0.72) / 0.08, 2.0));
+    vec3 asphalt = vec3(0.020, 0.021, 0.023) * (0.80 + 0.25 * g1 + 0.18 * g2) * mix(1.0, 1.22, patches) * (1.0 - 0.08 * wheelTrack);
+
+    // --- Sidewalk tiles (30 cm interlocking) and granite kerb ---
+    vec2 tu = vec2(along, across) / 0.3;
+    vec2 tf = fract(tu);
+    vec2 taa = vec2(awAlong, awAcross) / 0.3;
+    float tile = smoothstep(0.04 - taa.x, 0.04 + taa.x, tf.x) * smoothstep(0.04 - taa.y, 0.04 + taa.y, tf.y);
+    float tileFade = 1.0 - smoothstep(0.02, 0.09, fp);
+    float tileTint = mix(1.0, 0.9 + 0.2 * hash21(floor(tu)), tileFade);
+    vec3 walk = vec3(0.046, 0.044, 0.042) * tileTint * mix(0.94, 0.62 + 0.38 * tile, tileFade) * (0.9 + 0.2 * g1);
+    vec3 kerbC = vec3(0.068, 0.067, 0.064) * (0.9 + 0.2 * g2);
+    vec3 alb = mix(asphalt, walk, isWalk);
+    alb = mix(alb, kerbC, kerb);
+    alb *= 1.0 - 0.35 * gutter * (1.0 - isWalk); // gutter shadow below the kerb step
+
+    // --- Road paint (worn) ---
+    float nearPrev = along - vIx.x;
+    float nearNext = vIx.y - along;
+    float nearIx = min(nearPrev, nearNext);
+    float marks = smoothstep(W * 0.5 + 1.0, W * 0.5 + 2.0, nearIx);
+    float carriage = W * 0.5 - walkW;
+    float paint = 0.0;
+    if (W >= 5.5) {
+      float centre = 1.0 - smoothstep(0.075 - awAcross, 0.075 + awAcross, abs(across));
+      float dashed = vMajor > 0.5 ? 1.0 : step(0.5, fract(along / 10.0));
+      paint = max(paint, centre * dashed * marks);
+      if (W >= 12.0) {
+        float laneLine = 1.0 - smoothstep(0.06 - awAcross, 0.06 + awAcross, abs(abs(across) - W * 0.25));
+        paint = max(paint, laneLine * step(0.5, fract(along / 10.0)) * marks);
+      }
+    }
+    if (W >= 4.0) {
+      float edgeLine = bandAA(carriage - abs(across), 0.22, 0.37, awAcross);
+      paint = max(paint, edgeLine * marks * (1.0 - isWalk));
+    }
+    if (W >= 6.0 || vMajor > 0.5) {
+      // Zebra crossing 2-6 m beyond the junction mouth, stop line further back on the inbound half
+      float zone = bandAA(nearIx, W * 0.5 + 2.0, W * 0.5 + 6.0, awAlong);
+      float stripes = bandAA(fract((across + W) / 0.9), 0.0, 0.5, awAcross / 0.9);
+      paint = max(paint, zone * stripes * (1.0 - isWalk) * step(abs(across), carriage - 0.3));
+      float stopBand = bandAA(nearIx, W * 0.5 + 7.0, W * 0.5 + 7.45, awAlong);
+      // Left-hand traffic: approaching the next junction you drive on the left half (across < 0)
+      float inbound = nearNext < nearPrev ? step(across, 0.0) : step(0.0, across);
+      paint = max(paint, stopBand * inbound * (1.0 - isWalk) * step(abs(across), carriage - 0.2));
+    }
+    float wear = mix(0.75, 0.55 + 0.45 * smoothstep(0.25, 0.7, noise2(xz * 3.1 + 4.0)), lodMid);
+    paint *= wear;
+    alb = mix(alb, vec3(0.24, 0.24, 0.225), paint);
+
+    // --- Wetness / roughness ---
+    float puddle = smoothstep(0.60, 0.74, fbm3(xz * 0.11 + 3.7)) * (1.0 - isWalk);
+    float wet = clamp(uWet * (0.55 + 0.45 * puddle) + puddle * uWet * 0.6, 0.0, 1.0);
+    float rough = mix(mix(0.42, 0.30, wheelTrack * (1.0 - isWalk)), 0.06, wet) * (0.9 + 0.2 * g2);
+    rough = mix(rough, 0.55, isWalk * (1.0 - wet));
+    alb *= mix(1.0, 0.62, wet * (1.0 - paint * 0.5)); // wet surfaces darken
+
+    // Micro-bump from the aggregate (near only, flattened by water films)
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    #ifndef LOW_POWER
+    float e = 0.02;
+    float h0 = noise2(xz * 23.0);
+    float hx = noise2((xz + vec2(e, 0.0)) * 23.0);
+    float hz = noise2((xz + vec2(0.0, e)) * 23.0);
+    float bump = 0.012 * lodFine * (1.0 - wet);
+    n = normalize(vec3(-(hx - h0) / e * bump, 1.0, -(hz - h0) / e * bump));
+    #endif
+
+    // Kerb step reads as a lit lip: tilt the normal across the kerb face
+    vec2 sideN = vec2(-vTangent.y, vTangent.x) * sign(across + 1e-4);
+    n = normalize(n + vec3(sideN.x, 0.0, sideN.y) * kerb * 0.9);
+
+    // --- Lighting: shared ground irradiance + street lamps (diffuse pools + specular) ---
+    vec4 gm = sampleGroundMap(xz);
+    float ao = 1.0 - 0.45 * smoothstep(0.08, 0.75, gm.r);
+    vec3 irr = groundIrradiance(n, viewDir, uObsElevM, 1.0);
+
+    float spacing = mix(38.0, 28.0, vMajor);
+    float lampH = mix(5.8, 8.5, vMajor);
+    float lampPower = clamp((uBortle - 2.0) / 5.5, 0.18, 1.0) * uNight;
+    vec3 lampTint = mix(vec3(1.0, 0.70, 0.42), vec3(0.86, 0.89, 1.0), vMajor * 0.55);
+    vec3 lampDiffuse = vec3(0.0);
+    vec3 lampSpec = vec3(0.0);
+    vec3 nrmV = -viewDir;
+    float nDotV = max(dot(n, nrmV), 0.02);
+    float F0 = 0.04;
+    if (lampPower > 0.001) {
+      float k0 = floor((along - spacing * 0.5) / spacing);
+      vec2 normal2 = vec2(-vTangent.y, vTangent.x);
+      for (int i = 0; i < 2; i++) {
+        float k = k0 + float(i);
+        float lampAlong = spacing * 0.5 + k * spacing;
+        float sgn = vMajor > 0.5 ? (mod(k, 2.0) < 0.5 ? 1.0 : -1.0) : 1.0;
+        float lampAcross = (W * 0.5 + 0.4) * 0.55 * sgn;
+        vec2 dxz = vTangent * (lampAlong - along) + normal2 * (lampAcross - across);
+        vec3 toL = vec3(dxz.x, lampH, dxz.y);
+        float d2 = dot(toL, toL);
+        vec3 Lv = toL * inversesqrt(d2);
+        float E = lampH * lampH / d2 * max(dot(n, Lv), 0.0) * (lampH / sqrt(d2)); // ~cos^3 law, unit at the foot
+        lampDiffuse += lampTint * E;
+        vec3 H = normalize(Lv + nrmV);
+        float D = beckmann(max(dot(n, H), 0.0), max(rough, 0.05));
+        float F = F0 + (1.0 - F0) * pow(1.0 - max(dot(H, nrmV), 0.0), 5.0);
+        lampSpec += lampTint * D * F * max(dot(n, Lv), 0.0) / (4.0 * nDotV) * (lampH * lampH / d2);
+      }
+    }
+    float distFade = 1.0 - smoothstep(180.0, 520.0, dist);
+    // Street lighting is ~10^4 x the natural night sky: it has to clear the ACES toe to read as lit asphalt
+    vec3 lit = alb * 4.2 * (irr * ao + lampDiffuse * lampPower * 8.0 * distFade);
+
+    // Reflections: sky / city glow (env) + moon glint, weighted by roughness & Fresnel
+    vec3 R = reflect(viewDir, n);
+    float Fv = F0 + (1.0 - F0) * pow(1.0 - nDotV, 5.0);
+    vec3 env = atmoSkyColor(vec3(R.x, max(abs(R.y), 0.02), R.z));
+    float gloss = pow(1.0 - clamp(rough, 0.0, 1.0), 2.0);
+    vec3 spec = env * Fv * gloss * mix(0.35, 1.0, wet);
+    vec3 Mv = normalize(uMoonDir);
+    if (Mv.y > -0.01 && uMoonIllum > 0.02) {
+      vec3 H = normalize(Mv + nrmV);
+      float D = beckmann(max(dot(n, H), 0.0), max(rough, 0.04));
+      spec += vec3(0.9, 0.93, 1.0) * 0.06 * pow(uMoonIllum, 1.5) * D * Fv * max(dot(n, Mv), 0.0) / (4.0 * nDotV)
+        * smoothstep(-0.01, 0.05, Mv.y) * (1.0 - 0.8 * uCloudCover) * uNight;
+    }
+    spec += lampSpec * lampPower * 0.35 * distFade * mix(0.5, 1.4, wet);
+
+    // Photo mode lifts the dark-adapted street, then haze + shared aerial perspective
+    float photoGain = mix(1.0, 2.0, uExposureBoost * uNight);
+    vec3 col = (lit + spec) * photoGain;
+    col = mix(col, uFogColor, smoothstep(90.0, 620.0, dist) * 0.22);
+    gl_FragColor = vec4(finishSurface(col, viewDir, dist, uObsElevM), 1.0);
+  }
+`;
+
 export const WATER_VERTEX_SHADER = /* glsl */ `
   attribute vec4 aReal; // real xEast, zSouth, distance (m), water level (m)
   varying vec3 vWorldPos;
   varying vec4 vReal;
+  ${FAR_FIELD_SHIFT_GLSL}
   void main() {
     vec4 wp = modelMatrix * vec4(position, 1.0);
+    float s = aReal.z > 1.0 ? length(position.xz) / aReal.z : 1.0;
+    wp.xyz = farFieldShift(wp.xyz, s);
     vWorldPos = wp.xyz;
     vReal = aReal;
     gl_Position = projectionMatrix * viewMatrix * wp;
@@ -405,9 +739,10 @@ export const WATER_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     vec2 rp = vReal.xy;
-    float dist = vReal.z;
     float level = vReal.w;
     vec3 V = normalize(vWorldPos - cameraPosition);
+    vec3 relReal = vec3(rp.x - cameraPosition.x, (level - uObsElevM) - cameraPosition.y, rp.y - cameraPosition.z);
+    float dist = max(mix(length(vWorldPos - cameraPosition), length(relReal), smoothstep(400.0, 900.0, vReal.z)), 0.5);
     float pxM = max(dist, 1.0) * 0.0018 / max(abs(V.y), 0.03) * 0.35;
 
     float unresolved;

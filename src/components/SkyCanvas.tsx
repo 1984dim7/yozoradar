@@ -14,12 +14,20 @@ import type { PlateauMeshData } from '../lib/plateau';
 import { buildLandscapeGeometry, groundHeightSampler, sceneRadius, snowAndTreeLine } from './landscape';
 import {
   ATMOSPHERE_GLSL,
+  FAR_FIELD_SHIFT_GLSL,
+  ROAD_FRAGMENT_SHADER,
+  ROAD_VERTEX_SHADER,
   SHARED_NOISE_GLSL,
   TERRAIN_FRAGMENT_SHADER,
   TERRAIN_VERTEX_SHADER,
   WATER_FRAGMENT_SHADER,
   WATER_VERTEX_SHADER
 } from './sceneShaders';
+import { MeteorLayer, buildDeepSkyGeometry, createDeepSkyMaterial, type MeteorSource } from './skyLayers';
+import { GROUND_MAP_HALF_M, buildGroundMap } from './groundMap';
+import { DEEP_SKY_MEMBER_STARS, DEEP_SKY_OBJECTS } from '../lib/deepSky';
+import { SPORADIC_SPEED_KMS, SPORADIC_ZHR, activeShowers, hourlyRate, type ShowerActivity } from '../lib/meteors';
+import { MILKY_WAY_URL, MILKY_WAY_UV_GLSL } from '../lib/milkyWay';
 import { CONSTELLATIONS, constellationCentroid } from '../lib/constellations';
 import type {
   CelestialSnapshot,
@@ -64,13 +72,45 @@ interface SkyCanvasProps {
   targetMarker: TargetMarker | null;
   viewMode: 'eye' | 'photo';
   cameraTarget: CameraTarget | null;
+  /** Simulated meteors from the showers active at the timeline moment (+ sporadics) */
+  showMeteors?: boolean;
+  /** Free-move nonce: each change smoothly returns the eye to the observation origin */
+  resetPositionNonce?: number;
   onViewChange?: (view: { azimuthDeg: number; altitudeDeg: number; fovDeg: number }) => void;
 }
+
+/** Narrowest field of view (telescope-like framing for deep-sky objects) */
+const MIN_FOV_DEG = 12;
+const MAX_FOV_DEG = 102;
+/** Free-move envelope: depth compression starts at 620 m, so stay well inside it */
+const MOVE_RADIUS_M = 450;
+const MOVE_SOFT_M = 390;
+const EYE_HEIGHT_M = 1.7;
+const MAX_HEIGHT_M = 450;
+
+const MOVE_CODES = new Set([
+  'KeyW',
+  'KeyA',
+  'KeyS',
+  'KeyD',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Space',
+  'ShiftLeft',
+  'ShiftRight',
+  'KeyE',
+  'KeyQ'
+]);
+
+const isTypingTarget = (el: Element | null): boolean =>
+  !!el && ((el as HTMLElement).isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
 
 interface ProjectedLabel {
   id: string;
   name: string;
-  kind: 'sun' | 'moon' | 'planet' | 'star' | 'galactic' | 'compass' | 'constellation' | 'target';
+  kind: 'sun' | 'moon' | 'planet' | 'star' | 'galactic' | 'compass' | 'constellation' | 'target' | 'deepsky' | 'radiant';
   x: number;
   y: number;
   sub?: string;
@@ -104,8 +144,11 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
   uniform float uLightGlow[72];
   uniform float uExposureBoost;
   uniform float uTime;
+  uniform sampler2D uMwTex;
+  uniform float uMwMix;
 
   ${SHARED_NOISE_GLSL}
+  ${MILKY_WAY_UV_GLSL}
 
   void main() {
     vec3 dir = normalize(vWorldDir);
@@ -197,6 +240,29 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     float localLpSuppression = 1.0 - clamp(lpIntensity * lpHeight * 2.4, 0.0, 0.92);
     if (nightDarkness > 0.01 && bortleClear > 0.04 && localMoonSuppression > 0.04 && localLpSuppression > 0.04 && alt > 0.0) {
       vec3 eqDir = normalize(uHorToEq * dir);
+      float airmassFade = smoothstep(0.0, 0.14, alt) * exp(-0.12 * (airmass - 1.0));
+      float mwVisibility = nightDarkness * bortleClear * localMoonSuppression * localLpSuppression * airmassFade;
+
+      // 5a. NASA SVS Deep Star Maps 2020 (Gaia/Hipparcos/Tycho) — cross-faded in once loaded
+      vec3 mwMeasured = vec3(0.0);
+      if (uMwMix > 0.001) {
+        vec3 t = texture2D(uMwTex, milkyWayUv(eqDir)).rgb;
+        vec3 lin = pow(t, vec3(2.2)) * 2.1;            // undo the asinh/display stretch (approx.)
+        float L = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        // Eye: rod vision — silvery blue-grey, slight contrast lift so the Great Rift reads naturally
+        vec3 eyeCol = vec3(0.86, 0.92, 1.05) * pow(max(L, 0.0), 1.12) * 0.86;
+        // Photo: long exposure — saturated, warm core, faint H-alpha where red exceeds green
+        vec3 sat = max(mix(vec3(L), lin, 1.55), 0.0);
+        float coreW = smoothstep(0.25, 1.0, L);
+        sat *= mix(vec3(1.0), vec3(1.10, 0.97, 0.80), coreW);
+        float ha = max(lin.r - lin.g * 0.92, 0.0);
+        sat += vec3(1.25, 0.16, 0.30) * ha * 1.6;
+        vec3 mwT = mix(eyeCol, sat, uExposureBoost);
+        mwMeasured = mwT * mix(0.20, 0.46, uExposureBoost);
+      }
+
+      vec3 mwProcedural = vec3(0.0);
+      if (uMwMix < 0.999) {
       float gX = dot(eqDir, uGalCoreEq);
       float gY = dot(eqDir, uGalEastEq);
       float gZ = dot(eqDir, uGalPoleEq);
@@ -234,9 +300,10 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       vec3 mwRod = vec3(dot(mwCol, vec3(0.25, 0.55, 0.20))) * vec3(0.90, 0.96, 1.06);
       mwCol = mix(mwRod, mwCol, mix(0.18, 1.0, uExposureBoost));
 
-      float airmassFade = smoothstep(0.0, 0.14, alt) * exp(-0.12 * (airmass - 1.0));
       float modeGain = mix(0.18, 0.42, uExposureBoost);
-      sky += mwCol * mwBrightness * modeGain * nightDarkness * bortleClear * localMoonSuppression * localLpSuppression * airmassFade;
+      mwProcedural = mwCol * mwBrightness * modeGain;
+      }
+      sky += mix(mwProcedural, mwMeasured, uMwMix) * mwVisibility;
     }
 
     // Apply Light Pollution Dome glow
@@ -328,7 +395,7 @@ const STAR_VERTEX_SHADER = /* glsl */ `
 
   void main() {
     vec4 worldPos = modelMatrix * vec4(position, 1.0);
-    vec3 dir = normalize(worldPos.xyz);
+    vec3 dir = normalize(worldPos.xyz - cameraPosition);
 
     if (dir.y < 0.002) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -421,7 +488,7 @@ const CONSTELLATION_VERTEX_SHADER = /* glsl */ `
   varying float vAlpha;
   void main() {
     vec4 worldPos = modelMatrix * vec4(position, 1.0);
-    vec3 dir = normalize(worldPos.xyz);
+    vec3 dir = normalize(worldPos.xyz - cameraPosition);
     vAlpha = uOpacity * smoothstep(-0.01, 0.07, dir.y);
     gl_Position = projectionMatrix * viewMatrix * worldPos;
   }
@@ -433,68 +500,6 @@ const CONSTELLATION_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     if (vAlpha < 0.01) discard;
     gl_FragColor = vec4(uColor, vAlpha);
-  }
-`;
-
-const ROAD_VERTEX_SHADER = /* glsl */ `
-  attribute vec2 aUv;
-  attribute float aMajor;
-  varying vec3 vWorldPos;
-  varying vec2 vUv;
-  varying float vMajor;
-  void main() {
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorldPos = wp.xyz;
-    vUv = aUv;
-    vMajor = aMajor;
-    gl_Position = projectionMatrix * viewMatrix * wp;
-  }
-`;
-
-const ROAD_FRAGMENT_SHADER = /* glsl */ `
-  precision highp float;
-  uniform vec3 uFogColor;
-  uniform float uNight;
-  varying vec3 vWorldPos;
-  varying vec2 vUv;
-  varying float vMajor;
-
-  ${SHARED_NOISE_GLSL}
-  ${ATMOSPHERE_GLSL}
-
-  void main() {
-    float dist = length(vWorldPos.xz);
-    float grain = 0.88 + 0.24 * noise2(vWorldPos.xz * 0.6);
-
-    // Dark asphalt center + slightly lighter concrete curb edges
-    float edgeMask = smoothstep(0.0, 0.11, vUv.y) * smoothstep(1.0, 0.89, vUv.y);
-    vec3 asphalt = mix(vec3(0.068, 0.072, 0.080), vec3(0.0055, 0.0065, 0.0095), uNight) * grain;
-    vec3 curb = mix(vec3(0.11, 0.115, 0.125), vec3(0.012, 0.013, 0.017), uNight);
-    vec3 col = mix(curb, asphalt, edgeMask);
-
-    // Subtle dashed lane divider on major roads
-    float centerDist = abs(vUv.y - 0.5);
-    float dash = step(0.58, fract(vUv.x / 11.0));
-    float centerLine = step(centerDist, 0.026) * dash * vMajor;
-    col = mix(col, mix(vec3(0.28, 0.28, 0.24), vec3(0.028, 0.028, 0.025), uNight), centerLine * 0.55);
-
-    // Periodic streetlight pools along real streets at night
-    float lampSpacing = mix(38.0, 28.0, vMajor);
-    float phase = abs(fract(vUv.x / lampSpacing) - 0.5) * 2.0;
-    float lateral = 1.0 - smoothstep(0.1, 0.95, abs(vUv.y - 0.5) * 2.0);
-    float pool = exp(-phase * phase * 4.5) * (0.45 + 0.55 * lateral);
-    float lampPower = clamp((uBortle - 2.0) / 5.5, 0.18, 1.0) * uNight;
-    float distFade = 1.0 - smoothstep(120.0, 460.0, dist);
-    vec3 lampTint = mix(vec3(0.95, 0.68, 0.36), vec3(0.86, 0.88, 0.98), vMajor * 0.55);
-    col += lampTint * pool * lampPower * distFade * (0.045 + 0.045 * vMajor);
-
-    // Daylight / moonlight response so asphalt sits in the same light as the terrain plate
-    float sunUp = smoothstep(-0.03, 0.2, uSunDir.y);
-    col *= mix(1.0, 0.75 + 0.5 * sunUp, 1.0 - uNight);
-    col *= mix(1.0, 1.7, uExposureBoost * uNight);
-    // Low urban haze + aerial perspective (same law as terrain, so the plate edge never shows)
-    col = mix(col, uFogColor, smoothstep(90.0, 620.0, dist) * 0.22);
-    gl_FragColor = vec4(finishSurface(col, normalize(vWorldPos), dist, uObsElevM), 1.0);
   }
 `;
 
@@ -515,8 +520,12 @@ const BUILDING_VERTEX_SHADER = /* glsl */ `
   varying float vHeight;
   varying float vKind;
   varying float vDistScale;
+  ${FAR_FIELD_SHIFT_GLSL}
   void main() {
     vec4 wp = modelMatrix * vec4(position, 1.0);
+    #ifdef FAR_SKYLINE
+    wp.xyz = farFieldShift(wp.xyz, 1.0 / max(aDistScale, 1.0));
+    #endif
     vWorldPos = wp.xyz;
     vNormal = normalize(mat3(modelMatrix) * normal);
     vUv = aUv;
@@ -559,8 +568,9 @@ const BUILDING_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     vec3 n = normalize(vNormal);
-    float dist = length(vWorldPos.xz) * vDistScale;
-    vec3 viewDir = normalize(vWorldPos);
+    vec3 toEye = vWorldPos - cameraPosition;
+    float dist = length(toEye) * vDistScale;
+    vec3 viewDir = normalize(toEye);
     float seedVar = bhash(vec2(vSeed, 1.7));
 
     // Archetype material tint: 0=house, 1=apartments, 2=commercial, 3=industrial
@@ -708,9 +718,11 @@ function bvToRgb(bv: number): [number, number, number] {
   return [1.0, 0.66, 0.48];
 }
 
+const CATALOG_STARS = [...BRIGHT_STARS, ...DEEP_SKY_MEMBER_STARS];
+
 function buildStarfieldGeometry(bgCount = 5600): THREE.BufferGeometry {
   const galacticCount = Math.round(bgCount * 0.55);
-  const total = BRIGHT_STARS.length + bgCount;
+  const total = CATALOG_STARS.length + bgCount;
   const positions = new Float32Array(total * 3);
   const mags = new Float32Array(total);
   const colors = new Float32Array(total * 3);
@@ -719,7 +731,7 @@ function buildStarfieldGeometry(bgCount = 5600): THREE.BufferGeometry {
   const R = 680;
 
   // Named catalog stars in exact J2000 Equatorial right-handed frame
-  BRIGHT_STARS.forEach((s, i) => {
+  CATALOG_STARS.forEach((s, i) => {
     const [x, y, z] = raDecToEquatorialUnit(s.raHours, s.decDeg);
     positions[i * 3] = x * R;
     positions[i * 3 + 1] = y * R;
@@ -745,7 +757,7 @@ function buildStarfieldGeometry(bgCount = 5600): THREE.BufferGeometry {
   };
 
   for (let j = 0; j < bgCount; j++) {
-    const idx = BRIGHT_STARS.length + j;
+    const idx = CATALOG_STARS.length + j;
     let eq: [number, number, number];
     let mag: number;
     let bv: number;
@@ -948,24 +960,54 @@ function buildRoadsGeometry(roads: RoadSegment[], ground: GroundFn = FLAT_GROUND
     return new THREE.BufferGeometry();
   }
 
+  // Junctions: OSM ways share their node coordinates where they meet
+  const nodeKey = (x: number, z: number) => `${Math.round(x * 2)},${Math.round(z * 2)}`;
+  const nodeUse = new Map<string, number>();
+  for (const r of roads) {
+    const seen = new Set<string>();
+    for (const [x, z] of r.pointsXZ) {
+      const k = nodeKey(x, z);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      nodeUse.set(k, (nodeUse.get(k) ?? 0) + 1);
+    }
+  }
+
   const positions: number[] = [];
   const uvs: number[] = [];
   const majors: number[] = [];
+  const widths: number[] = [];
+  const tangents: number[] = [];
+  const ixs: number[] = [];
   // Ribbons drape over the blended terrain: segments are split every ~12 m and lifted 12 cm
   const ROAD_LIFT = 0.12;
   const MAX_PIECE = 12;
+  const FAR = 1e5;
 
   for (const r of roads) {
     const pts = r.pointsXZ;
     if (pts.length < 2) continue;
     const halfW = r.widthM * 0.5;
     const major = r.isMajor ? 1 : 0;
-    let distAlong = 0;
 
-    const push = (x: number, z: number, u: number, v: number) => {
-      positions.push(x, ground(x, z) + ROAD_LIFT, z);
-      uvs.push(u, v);
-      majors.push(major);
+    // Along-distance of every polyline point (same skip rule as the lamp placement) + junction list
+    const ptU: number[] = [0];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const len = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+      ptU.push(ptU[i] + (len < 0.5 ? 0 : len));
+    }
+    const junctions = pts
+      .map(([x, z], i) => ((nodeUse.get(nodeKey(x, z)) ?? 0) >= 2 ? ptU[i] : NaN))
+      .filter((u) => !Number.isNaN(u));
+    const prevIx = (u: number) => {
+      let best = -FAR;
+      for (const j of junctions) if (j <= u + 1e-3 && j > best) best = j;
+      return best;
+    };
+    const nextIx = (u: number) => {
+      let best = FAR;
+      for (const j of junctions) if (j >= u - 1e-3 && j < best) best = j;
+      return best;
     };
 
     for (let i = 0; i < pts.length - 1; i++) {
@@ -975,9 +1017,20 @@ function buildRoadsGeometry(roads: RoadSegment[], ground: GroundFn = FLAT_GROUND
       const dz = z2 - z1;
       const segLen = Math.hypot(dx, dz);
       if (segLen < 0.5) continue;
-
-      const nx = (-dz / segLen) * halfW;
-      const nz = (dx / segLen) * halfW;
+      const tx = dx / segLen;
+      const tz = dz / segLen;
+      const nx = -tz * halfW;
+      const nz = tx * halfW;
+      const ixP = prevIx(ptU[i]);
+      const ixN = nextIx(ptU[i + 1]);
+      const push = (x: number, z: number, u: number, v: number) => {
+        positions.push(x, ground(x, z) + ROAD_LIFT, z);
+        uvs.push(u, v);
+        majors.push(major);
+        widths.push(r.widthM);
+        tangents.push(tx, tz);
+        ixs.push(ixP, ixN);
+      };
       const pieces = Math.max(1, Math.ceil(segLen / MAX_PIECE));
       for (let k = 0; k < pieces; k++) {
         const t1 = k / pieces;
@@ -986,8 +1039,8 @@ function buildRoadsGeometry(roads: RoadSegment[], ground: GroundFn = FLAT_GROUND
         const az = z1 + dz * t1;
         const bx = x1 + dx * t2;
         const bz = z1 + dz * t2;
-        const u1 = distAlong + segLen * t1;
-        const u2 = distAlong + segLen * t2;
+        const u1 = ptU[i] + segLen * t1;
+        const u2 = ptU[i] + segLen * t2;
         push(ax - nx, az - nz, u1, 0);
         push(ax + nx, az + nz, u1, 1);
         push(bx + nx, bz + nz, u2, 1);
@@ -996,7 +1049,6 @@ function buildRoadsGeometry(roads: RoadSegment[], ground: GroundFn = FLAT_GROUND
         push(bx + nx, bz + nz, u2, 1);
         push(bx - nx, bz - nz, u2, 0);
       }
-      distAlong += segLen;
     }
   }
 
@@ -1004,6 +1056,9 @@ function buildRoadsGeometry(roads: RoadSegment[], ground: GroundFn = FLAT_GROUND
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('aUv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setAttribute('aMajor', new THREE.Float32BufferAttribute(majors, 1));
+  geo.setAttribute('aWidth', new THREE.Float32BufferAttribute(widths, 1));
+  geo.setAttribute('aTangent', new THREE.Float32BufferAttribute(tangents, 2));
+  geo.setAttribute('aIx', new THREE.Float32BufferAttribute(ixs, 2));
   return geo;
 }
 
@@ -1260,11 +1315,29 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   targetMarker,
   viewMode,
   cameraTarget,
+  showMeteors = true,
+  resetPositionNonce = 0,
   onViewChange
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
   const [hudView, setHudView] = useState({ azimuthDeg: 180, altitudeDeg: 18, fovDeg: 68 });
+  const [hudMove, setHudMove] = useState<{ distM: number; bearing: string; heightM: number } | null>(null);
+  const lowPowerRef = useRef<boolean | null>(null);
+  if (lowPowerRef.current === null) lowPowerRef.current = detectLowPowerDevice();
+  /** Canvas2D ground map (building contact AO, paved areas) shared by terrain and road shaders */
+  const groundMapUniforms = useRef({
+    uGroundMap: { value: null as THREE.Texture | null },
+    uHasGroundMap: { value: 0 },
+    uGroundMapHalf: { value: GROUND_MAP_HALF_M }
+  }).current;
+  const groundFnRef = useRef<GroundFn>(groundHeightSampler(terrain.grid));
+  const moveRef = useRef({
+    pos: new THREE.Vector3(),
+    vel: new THREE.Vector3(),
+    keys: new Set<string>(),
+    returning: false
+  });
 
   const propsRef = useRef({
     lat,
@@ -1278,6 +1351,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     autoPan,
     targetMarker,
     viewMode,
+    showMeteors,
     onViewChange
   });
   propsRef.current = {
@@ -1292,6 +1366,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     autoPan,
     targetMarker,
     viewMode,
+    showMeteors,
     onViewChange
   };
 
@@ -1325,9 +1400,30 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     st.targetAzDeg = cameraTarget.azimuthDeg;
     st.targetAltDeg = Math.max(-6, Math.min(86, cameraTarget.altitudeDeg));
     if (cameraTarget.fovDeg) {
-      st.targetFovDeg = Math.max(35, Math.min(102, cameraTarget.fovDeg));
+      st.targetFovDeg = Math.max(MIN_FOV_DEG, Math.min(MAX_FOV_DEG, cameraTarget.fovDeg));
     }
   }, [cameraTarget]);
+
+  // New place: the walkable ground changes, so snap the eye back to the observation origin
+  useEffect(() => {
+    groundFnRef.current = groundHeightSampler(terrain.grid);
+    const mv = moveRef.current;
+    mv.pos.set(0, 0, 0);
+    mv.vel.set(0, 0, 0);
+    mv.returning = false;
+  }, [terrain]);
+
+  useEffect(() => {
+    if (resetPositionNonce > 0) moveRef.current.returning = true;
+  }, [resetPositionNonce]);
+
+  useEffect(() => {
+    const tex = showBuildings ? buildGroundMap(buildings, roads, usePlateau ? plateau : null, !!lowPowerRef.current) : null;
+    const old = groundMapUniforms.uGroundMap.value;
+    groundMapUniforms.uGroundMap.value = tex;
+    groundMapUniforms.uHasGroundMap.value = tex ? 1 : 0;
+    old?.dispose();
+  }, [buildings, roads, plateau, usePlateau, showBuildings, groundMapUniforms]);
 
   useEffect(() => {
     rebuildLandscapeRef.current?.();
@@ -1381,7 +1477,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       2400
     );
 
-    const lowPower = detectLowPowerDevice();
+    const lowPower = !!lowPowerRef.current;
     const pixelRatio = Math.min(window.devicePixelRatio || 1, lowPower ? 1.5 : 2);
     const renderer = new THREE.WebGLRenderer({
       antialias: !lowPower,
@@ -1409,7 +1505,9 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       uBortle: { value: 4.0 },
       uLightGlow: { value: sharedLightGlow },
       uExposureBoost: { value: 0.0 },
-      uTime: { value: 0 }
+      uTime: { value: 0 },
+      uMwTex: { value: null as THREE.Texture | null },
+      uMwMix: { value: 0 }
     };
 
     const skyMat = new THREE.ShaderMaterial({
@@ -1474,7 +1572,68 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     const constellationLines = new THREE.LineSegments(constellationGeo, constellationMat);
     constellationLines.renderOrder = -8;
     celestialGroup.add(constellationLines);
+
+    // Deep-sky objects: J2000 quads in the same celestial group, sharing the stars' visibility uniforms
+    const skyVisUniforms = {
+      uSunDir: starUniforms.uSunDir,
+      uMoonDir: starUniforms.uMoonDir,
+      uMoonIllum: starUniforms.uMoonIllum,
+      uBortle: starUniforms.uBortle,
+      uLightGlow: starUniforms.uLightGlow,
+      uCloudLow: starUniforms.uCloudLow,
+      uCloudMid: starUniforms.uCloudMid,
+      uCloudHigh: starUniforms.uCloudHigh,
+      uExposureBoost: starUniforms.uExposureBoost,
+      uTime: starUniforms.uTime
+    };
+    const dsoGeo = buildDeepSkyGeometry();
+    const { material: dsoMat, zoomGain: dsoZoomGain } = createDeepSkyMaterial(skyVisUniforms);
+    const dsoMesh = new THREE.Mesh(dsoGeo, dsoMat);
+    dsoMesh.renderOrder = -9.5;
+    dsoMesh.frustumCulled = false;
+    celestialGroup.add(dsoMesh);
     scene.add(celestialGroup);
+
+    const meteorLayer = new MeteorLayer(skyVisUniforms);
+    scene.add(meteorLayer.mesh);
+    let meteorSources: MeteorSource[] = [];
+    let meteorActivity: ShowerActivity[] = [];
+    let meteorSourcesAtMs = Number.NEGATIVE_INFINITY;
+    let meteorSourcesFrame = -1;
+
+    // NASA SVS Milky Way map: lazy, never blocks first paint; procedural Milky Way until it fades in
+    let mwFade = -1;
+    let mwTexture: THREE.Texture | null = null;
+    let disposed = false;
+    const loadMilkyWay = () => {
+      if (disposed || renderer.capabilities.maxTextureSize < 4096) return;
+      new THREE.TextureLoader().load(
+        MILKY_WAY_URL,
+        (tex) => {
+          if (disposed) {
+            tex.dispose();
+            return;
+          }
+          tex.colorSpace = THREE.NoColorSpace;
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.ClampToEdgeWrapping;
+          // No mip chain: the RA seam (u wraps 1 -> 0) would otherwise pick the smallest mip there
+          tex.generateMipmaps = false;
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.anisotropy = 1;
+          mwTexture = tex;
+          skyUniforms.uMwTex.value = tex;
+          mwFade = 0;
+        },
+        undefined,
+        () => {
+          // Map not bundled (or offline): keep the procedural Milky Way
+        }
+      );
+    };
+    const idle = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+    const mwTimer = window.setTimeout(() => (idle ? idle(loadMilkyWay, { timeout: 2500 }) : loadMilkyWay()), 900);
 
     // 3. Moon Sprite
     const moonMat = new THREE.ShaderMaterial({
@@ -1537,15 +1696,18 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     // 4a. Real 3D polar terrain mesh (DEM, 34 km, curvature, sun/moon relief shading)
     const terrainUniforms = {
       ...atmoUniforms,
+      ...groundMapUniforms,
       uNight: nightU,
       uHasBuildings: { value: 0 },
       uSnowLineM: { value: 2600 },
       uTreeLineM: { value: 2400 }
     };
+    const lowPowerDefines: Record<string, number> = lowPower ? { LOW_POWER: 1 } : {};
     const terrainMat = new THREE.ShaderMaterial({
       vertexShader: TERRAIN_VERTEX_SHADER,
       fragmentShader: TERRAIN_FRAGMENT_SHADER,
-      uniforms: terrainUniforms
+      uniforms: terrainUniforms,
+      defines: lowPowerDefines
     });
     const terrainMesh = new THREE.Mesh(new THREE.BufferGeometry(), terrainMat);
     terrainMesh.frustumCulled = false;
@@ -1589,13 +1751,16 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     // 4c. Real OSM Roads & Streetlight Pools
     const roadUniforms = {
       ...atmoUniforms,
+      ...groundMapUniforms,
       uFogColor: fogColorU,
-      uNight: nightU
+      uNight: nightU,
+      uWet: { value: 0 }
     };
     const roadsMat = new THREE.ShaderMaterial({
       vertexShader: ROAD_VERTEX_SHADER,
       fragmentShader: ROAD_FRAGMENT_SHADER,
       uniforms: roadUniforms,
+      defines: lowPowerDefines,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1
@@ -1690,7 +1855,20 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         plateauMesh,
         buildingsMesh,
         camState: camStateRef.current,
-        propsRef
+        move: moveRef.current,
+        propsRef,
+        meteorLayer,
+        get meteorActivity() {
+          return meteorActivity;
+        },
+        /** Preview: launch n meteors from the strongest active shower (or sporadics) */
+        spawnMeteors(n = 5) {
+          const src = meteorSources.find((m) => m.radiant) ?? { radiant: null, hourlyRate: 1, speedKms: SPORADIC_SPEED_KMS, r: 3 };
+          const t = (performance.now() - startMs) * 0.001;
+          let ok = 0;
+          for (let i = 0; i < n; i++) if (meteorLayer.spawn(src, t, 5.5)) ok++;
+          return ok;
+        }
       };
     }
 
@@ -1723,7 +1901,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       if (activePointers.has(e.pointerId)) activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (activePointers.size >= 2 && pinchStartDist > 0) {
         const ratio = pinchStartDist / Math.max(1, pinchDistance());
-        st.targetFovDeg = Math.max(35, Math.min(102, pinchStartFov * ratio));
+        st.targetFovDeg = Math.max(MIN_FOV_DEG, Math.min(MAX_FOV_DEG, pinchStartFov * ratio));
         return;
       }
       if (!st.dragging) return;
@@ -1748,7 +1926,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const st = camStateRef.current;
-      st.targetFovDeg = Math.max(35, Math.min(102, st.targetFovDeg + e.deltaY * 0.04));
+      // Multiplicative zoom: equally responsive at 100 deg and at telescope-like 12 deg
+      st.targetFovDeg = Math.max(MIN_FOV_DEG, Math.min(MAX_FOV_DEG, st.targetFovDeg * Math.exp(e.deltaY * 0.0011)));
     };
 
     dom.addEventListener('pointerdown', onPointerDown);
@@ -1756,6 +1935,30 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     dom.addEventListener('pointerup', onPointerUp);
     dom.addEventListener('pointercancel', onPointerUp);
     dom.addEventListener('wheel', onWheel, { passive: false });
+
+    // Free move (Minecraft-style): WASD / arrows walk, Space / E rise, Shift / Q sink, R returns home
+    const onMoveKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTypingTarget(e.target as Element | null) || isTypingTarget(document.activeElement)) return;
+      const mv = moveRef.current;
+      if (MOVE_CODES.has(e.code)) {
+        mv.keys.add(e.code);
+        mv.returning = false;
+        // Keep Space / arrows from scrolling the page or "clicking" a focused button
+        if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+      } else if (e.code === 'KeyR' && !e.repeat) {
+        mv.returning = true;
+        mv.keys.clear();
+      }
+    };
+    const onMoveKeyUp = (e: KeyboardEvent) => {
+      moveRef.current.keys.delete(e.code);
+      if (e.code === 'Space') e.preventDefault();
+    };
+    const clearMoveKeys = () => moveRef.current.keys.clear();
+    window.addEventListener('keydown', onMoveKeyDown);
+    window.addEventListener('keyup', onMoveKeyUp);
+    window.addEventListener('blur', clearMoveKeys);
 
     const onResize = () => {
       if (!container) return;
@@ -1773,7 +1976,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     const eqToHorMat3 = new THREE.Matrix3();
 
     const projectToScreen = (vec: THREE.Vector3, w: number, h: number): { x: number; y: number } | null => {
-      const p = vec.clone().project(camera);
+      const p = vec.clone().add(camera.position).project(camera);
       if (p.z > 1 || p.z < -1) return null;
       const x = (p.x * 0.5 + 0.5) * w;
       const y = (-p.y * 0.5 + 0.5) * h;
@@ -1815,8 +2018,73 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         camera.updateProjectionMatrix();
       }
 
+      // --- Free move ---
+      const mv = moveRef.current;
+      const groundAt = groundFnRef.current;
+      if (mv.returning) {
+        mv.vel.set(0, 0, 0);
+        mv.pos.multiplyScalar(Math.exp(-dt * 3.2));
+        if (mv.pos.lengthSq() < 0.0025) {
+          mv.pos.set(0, 0, 0);
+          mv.returning = false;
+        }
+      } else {
+        const k = mv.keys;
+        const fwdIn = (k.has('KeyW') || k.has('ArrowUp') ? 1 : 0) - (k.has('KeyS') || k.has('ArrowDown') ? 1 : 0);
+        const rightIn = (k.has('KeyD') || k.has('ArrowRight') ? 1 : 0) - (k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0);
+        const upIn =
+          (k.has('Space') || k.has('KeyE') ? 1 : 0) - (k.has('ShiftLeft') || k.has('ShiftRight') || k.has('KeyQ') ? 1 : 0);
+        const azR = THREE.MathUtils.degToRad(st.azDeg);
+        const heightAbove = Math.max(0, mv.pos.y - groundAt(mv.pos.x, mv.pos.z));
+        const speedH = 7 + heightAbove * 0.3;
+        const speedV = 6 + heightAbove * 0.22;
+        const inLen = Math.hypot(fwdIn, rightIn) || 1;
+        const tvx = ((Math.sin(azR) * fwdIn + Math.cos(azR) * rightIn) / inLen) * speedH;
+        const tvz = ((-Math.cos(azR) * fwdIn + Math.sin(azR) * rightIn) / inLen) * speedH;
+        const a = 1 - Math.exp(-dt * 6);
+        mv.vel.x += (tvx - mv.vel.x) * a;
+        mv.vel.z += (tvz - mv.vel.z) * a;
+        mv.vel.y += (upIn * speedV - mv.vel.y) * a;
+        // Soft horizontal envelope: outward motion eases to a stop near the 450 m edge
+        const r = Math.hypot(mv.pos.x, mv.pos.z);
+        if (r > MOVE_SOFT_M) {
+          const ox = mv.pos.x / r;
+          const oz = mv.pos.z / r;
+          const vOut = mv.vel.x * ox + mv.vel.z * oz;
+          if (vOut > 0) {
+            const brake = THREE.MathUtils.smoothstep(r, MOVE_SOFT_M, MOVE_RADIUS_M);
+            mv.vel.x -= ox * vOut * brake;
+            mv.vel.z -= oz * vOut * brake;
+          }
+        }
+        mv.pos.addScaledVector(mv.vel, dt);
+        const r2 = Math.hypot(mv.pos.x, mv.pos.z);
+        if (r2 > MOVE_RADIUS_M) {
+          mv.pos.x *= MOVE_RADIUS_M / r2;
+          mv.pos.z *= MOVE_RADIUS_M / r2;
+        }
+      }
+      if (mv.pos.x !== 0 || mv.pos.z !== 0 || mv.pos.y !== 0) {
+        const g = groundAt(mv.pos.x, mv.pos.z);
+        // Never below eye height over the local ground (the origin keeps its classic 2 m eye)
+        const floorY = Math.hypot(mv.pos.x, mv.pos.z) < 0.5 ? Math.min(0, g + EYE_HEIGHT_M) : g + EYE_HEIGHT_M;
+        if (mv.pos.y < floorY) {
+          mv.pos.y = floorY;
+          if (mv.vel.y < 0) mv.vel.y = 0;
+        }
+        if (mv.pos.y > g + MAX_HEIGHT_M) {
+          mv.pos.y = g + MAX_HEIGHT_M;
+          if (mv.vel.y > 0) mv.vel.y = 0;
+        }
+      }
+      camera.position.copy(mv.pos);
+      // Sky dome, stars / DSOs, moon and meteors are at infinity: they travel with the eye
+      skyDome.position.copy(mv.pos);
+      celestialGroup.position.copy(mv.pos);
+      meteorLayer.mesh.position.copy(mv.pos);
+
       const [lx, ly, lz] = azAltToVec3(st.azDeg, st.altDeg);
-      camera.lookAt(lx * 100, ly * 100, lz * 100);
+      camera.lookAt(mv.pos.x + lx * 100, mv.pos.y + ly * 100, mv.pos.z + lz * 100);
 
       // Sun & Moon vectors
       const [sx, sy, sz] = azAltToVec3(curCel.sun.azimuthDeg, curCel.sun.altitudeDeg);
@@ -1866,8 +2134,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
 
       // Moon billboard
       const cloudBlock = Math.min(1, (curW.cloudLow * 0.95 + curW.cloudMid * 0.65 + curW.cloudHigh * 0.3) / 100);
-      moonMesh.position.set(mx * 640, my * 640, mz * 640);
-      moonMesh.lookAt(0, 0, 0);
+      moonMesh.position.set(mv.pos.x + mx * 640, mv.pos.y + my * 640, mv.pos.z + mz * 640);
+      moonMesh.lookAt(mv.pos);
       moonMesh.visible = curCel.moon.altitudeDeg > -2;
       moonMat.uniforms.uPhaseAngle.value = curCel.moon.phaseAngleDeg;
       moonMat.uniforms.uOpacity.value =
@@ -1917,8 +2185,12 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       // nearest water surface, so lakes reflect the real sky, ridgelines, moon and city lights.
       if (waterMesh.visible) {
         const facesPerFrame = lowPower ? 1 : 2;
-        envCam.position.set(0, 2 * waterProbeY, 0);
+        envCam.position.set(mv.pos.x, 2 * waterProbeY - mv.pos.y, mv.pos.z);
         envCam.updateMatrixWorld(true);
+        skyDome.position.copy(envCam.position);
+        celestialGroup.position.copy(envCam.position);
+        moonMesh.position.set(envCam.position.x + mx * 640, envCam.position.y + my * 640, envCam.position.z + mz * 640);
+        meteorLayer.mesh.position.copy(envCam.position);
         if (envCam.coordinateSystem !== renderer.coordinateSystem) {
           envCam.coordinateSystem = renderer.coordinateSystem;
           envCam.updateCoordinateSystem();
@@ -1941,11 +2213,61 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         }
         waterMesh.visible = true;
         envRT.texture.generateMipmaps = true;
+        skyDome.position.copy(mv.pos);
+        celestialGroup.position.copy(mv.pos);
+        moonMesh.position.set(mv.pos.x + mx * 640, mv.pos.y + my * 640, mv.pos.z + mz * 640);
+        meteorLayer.mesh.position.copy(mv.pos);
         starUniforms.uPixelRatio.value = prevPixelRatio;
         lampUniforms.uPixelRatio.value = pixelRatio;
         renderer.setRenderTarget(prevTarget);
         if (!envReady) waterUniforms.uHasEnv.value = 0;
       }
+
+      // Milky Way map cross-fade (~1.6 s) once the lazy texture has arrived
+      if (mwFade >= 0 && mwFade < 1) {
+        mwFade = Math.min(1, mwFade + dt / 1.6);
+        skyUniforms.uMwMix.value = mwFade * mwFade * (3 - 2 * mwFade);
+      }
+      // Narrow FOV = more aperture / magnification feel: deep-sky detection gains up to ~1.6 mag
+      dsoZoomGain.value = THREE.MathUtils.clamp((60 - st.fovDeg) / 40, 0, 1) * 1.6;
+      roadUniforms.uWet.value = THREE.MathUtils.clamp((curW.humidity - 82) / 16, 0, 1) * 0.7 + cloudBlock * 0.15;
+
+      // Meteor showers active at the timeline moment (re-evaluated when the clock moves)
+      if (Math.abs(curCel.timestampMs - meteorSourcesAtMs) > 60_000 || frameCount - meteorSourcesFrame > 600) {
+        meteorSourcesAtMs = curCel.timestampMs;
+        meteorSourcesFrame = frameCount;
+        meteorActivity = activeShowers(curCel.timestampMs);
+      }
+      const moonPenalty = curCel.moon.altitudeDeg > 0 ? 1.6 * Math.pow(curCel.moon.illumination, 1.5) : 0;
+      const meteorLM = Math.max(2.5, curLP.limitingMagnitude - moonPenalty + (curViewMode === 'photo' ? 0.8 : 0));
+      if (frameCount % 30 === 0 || meteorSources.length === 0) {
+        meteorSources = meteorActivity
+          .filter((a) => a.zhrNow >= 1)
+          .map((a) => {
+            const hor = equToHorizontal(a.raDeg / 15, a.decDeg, curLat, curCel.lstDeg);
+            return {
+              radiant: new THREE.Vector3(...azAltToVec3(hor.azimuthDeg, hor.altitudeDeg)),
+              hourlyRate: hourlyRate(a.zhrNow, hor.altitudeDeg, meteorLM, a.shower.r),
+              speedKms: a.shower.speedKms,
+              r: a.shower.r
+            };
+          });
+        meteorSources.push({
+          radiant: null,
+          hourlyRate: SPORADIC_ZHR / Math.pow(3, Math.max(0, 6.5 - meteorLM)),
+          speedKms: SPORADIC_SPEED_KMS,
+          r: 3
+        });
+      }
+      meteorLayer.update({
+        nowSec: elapsed,
+        dt,
+        sources: meteorSources,
+        limitingMag: meteorLM,
+        darkness: THREE.MathUtils.clamp((-curCel.sun.altitudeDeg - 4) / 10, 0, 1),
+        fovDeg: st.fovDeg,
+        enabled: propsRef.current.showMeteors
+      });
 
       // Constellation figures fade in with astronomical darkness (brighter in Photo mode)
       const constDark = THREE.MathUtils.clamp((-curCel.sun.altitudeDeg - 3) / 9, 0, 1);
@@ -1969,6 +2291,18 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           altitudeDeg: Math.round(st.altDeg),
           fovDeg: Math.round(st.fovDeg)
         });
+        const offM = Math.hypot(mv.pos.x, mv.pos.z);
+        const heightM = mv.pos.y - groundAt(mv.pos.x, mv.pos.z);
+        if (offM > 1 || Math.abs(mv.pos.y) > 0.5) {
+          const brg = ((Math.atan2(mv.pos.x, -mv.pos.z) * 180) / Math.PI + 360) % 360;
+          const bearing = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(brg / 45) % 8];
+          setHudMove((prev) => {
+            const next = { distM: Math.round(offM), bearing, heightM: Math.round(heightM) };
+            return prev && prev.distM === next.distM && prev.heightM === next.heightM && prev.bearing === next.bearing ? prev : next;
+          });
+        } else {
+          setHudMove((prev) => (prev ? null : prev));
+        }
 
         const nextLabels: ProjectedLabel[] = [];
         if (curCinema) {
@@ -2071,6 +2405,47 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
               }
             }
           }
+          // Deep-sky objects: bright ones at any zoom, fainter ones once zoomed in like a finder scope
+          if (sunDark > 0.6) {
+            const magCut = (curViewMode === 'photo' ? 7.5 : 6.0) + THREE.MathUtils.clamp((60 - st.fovDeg) / 40, 0, 1) * 2.5;
+            for (const o of DEEP_SKY_OBJECTS) {
+              if (o.mag > magCut) continue;
+              const hor = equToHorizontal(o.raHours, o.decDeg, curLat, curCel.lstDeg);
+              if (hor.altitudeDeg < 6) continue;
+              const sc = projectToScreen(
+                new THREE.Vector3(...azAltToVec3(hor.azimuthDeg, hor.altitudeDeg)).multiplyScalar(300),
+                w,
+                h
+              );
+              if (sc) {
+                const short = o.designations[0].startsWith('M') ? o.designations[0] : o.name;
+                nextLabels.push({ id: `dso-${o.id}`, name: short, kind: 'deepsky', x: sc.x, y: sc.y });
+              }
+            }
+          }
+          // Active meteor-shower radiants (ZHR >= 5 right now)
+          if (sunDark > 0.45 && propsRef.current.showMeteors) {
+            for (const a of meteorActivity) {
+              if (a.zhrNow < 5) continue;
+              const hor = equToHorizontal(a.raDeg / 15, a.decDeg, curLat, curCel.lstDeg);
+              if (hor.altitudeDeg < 0) continue;
+              const sc = projectToScreen(
+                new THREE.Vector3(...azAltToVec3(hor.azimuthDeg, hor.altitudeDeg)).multiplyScalar(300),
+                w,
+                h
+              );
+              if (sc) {
+                nextLabels.push({
+                  id: `rad-${a.shower.code}`,
+                  name: a.shower.name,
+                  kind: 'radiant',
+                  sub: `ZHR ${Math.round(a.zhrNow)}`,
+                  x: sc.x,
+                  y: sc.y
+                });
+              }
+            }
+          }
         }
         setLabels(nextLabels);
       }
@@ -2086,6 +2461,15 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       dom.removeEventListener('pointerup', onPointerUp);
       dom.removeEventListener('pointercancel', onPointerUp);
       dom.removeEventListener('wheel', onWheel);
+      window.removeEventListener('keydown', onMoveKeyDown);
+      window.removeEventListener('keyup', onMoveKeyUp);
+      window.removeEventListener('blur', clearMoveKeys);
+      disposed = true;
+      window.clearTimeout(mwTimer);
+      mwTexture?.dispose();
+      dsoMat.dispose();
+      dsoGeo.dispose();
+      meteorLayer.dispose();
       // Render targets must be released while the renderer's GL state still exists
       envRT.dispose();
       renderer.dispose();
@@ -2150,6 +2534,34 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
             );
           }
 
+          if (lbl.kind === 'deepsky') {
+            return (
+              <div
+                key={lbl.id}
+                style={{ transform: `translate(${lbl.x}px, ${lbl.y}px) translate(-50%, 70%)` }}
+                className="absolute top-0 left-0 text-[10px] tracking-wide text-violet-200/70 whitespace-nowrap"
+              >
+                {lbl.name}
+              </div>
+            );
+          }
+
+          if (lbl.kind === 'radiant') {
+            return (
+              <div
+                key={lbl.id}
+                style={{ transform: `translate(${lbl.x}px, ${lbl.y}px) translate(-50%, -50%)` }}
+                className="absolute top-0 left-0 flex flex-col items-center"
+              >
+                <div className="w-5 h-5 rounded-full border border-dashed border-amber-200/60" />
+                <div className="mt-0.5 text-[10px] text-amber-100/75 whitespace-nowrap">
+                  {lbl.name}
+                  {lbl.sub && <span className="ml-1 font-mono-num opacity-70">{lbl.sub}</span>}
+                </div>
+              </div>
+            );
+          }
+
           if (lbl.kind === 'target') {
             return (
               <div
@@ -2199,6 +2611,17 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           <span>ALT {hudView.altitudeDeg}°</span>
           <span className="text-slate-600">•</span>
           <span>FOV {hudView.fovDeg}°</span>
+          {hudMove && (
+            <>
+              <span className="text-slate-600">•</span>
+              <span className="text-emerald-200/90">
+                {hudMove.distM > 0 ? `${hudMove.distM}m ${hudMove.bearing}` : 'ORIGIN'} · ALT +{Math.max(0, hudMove.heightM)}m
+              </span>
+              <kbd className="text-[10px] text-slate-400" title="Return to the observation point">
+                R
+              </kbd>
+            </>
+          )}
         </div>
       </div>
     </div>

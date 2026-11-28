@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Prestar \u2014 Global 3D Sky, Stargazing & Sunset Observatory built for the Open Agentic Web",
+  "description": "Prestar — Global 3D Sky, Stargazing & Sunset Observatory built for the Open Agentic Web",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
@@ -11,9 +11,12 @@
     "verify:basis": "node scripts/verify-basis.mjs",
     "verify:light": "node scripts/verify-light-grid.mjs",
     "verify:artifacts": "node scripts/verify-artifacts.mjs",
-    "verify": "npm run build && npm run verify:artifacts && npm run verify:basis && npm run verify:light",
+    "verify:milkyway": "node scripts/verify-milkyway.mjs",
+    "verify:sky": "node scripts/verify-sky-catalogs.mjs",
+    "verify": "npm run build && npm run verify:artifacts && npm run verify:basis && npm run verify:light && npm run verify:milkyway && npm run verify:sky",
     "build:light-grid": "node scripts/build-light-grid.mjs",
-    "build:plateau-index": "node scripts/build-plateau-index.mjs"
+    "build:plateau-index": "node scripts/build-plateau-index.mjs",
+    "build:milkyway": "node scripts/fetch-milkyway.mjs"
   },
   "dependencies": {
     "astronomy-engine": "^2.1.19",

@@ -62,6 +62,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
             type="button"
             onClick={onTogglePlay}
             aria-label={playing ? 'Pause timelapse' : 'Play sky timelapse'}
+            title={playing ? 'Pause timelapse (K)' : 'Play sky timelapse (K)'}
             className="w-8 h-8 flex items-center justify-center rounded-xl bg-cyan-400/20 text-cyan-200 border border-cyan-400/35 hover:bg-cyan-400/30 transition"
           >
             {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}

@@ -35,10 +35,12 @@ const KIND_LABEL: Record<SkyTarget['kind'], string> = {
   planet: 'Planet',
   galactic: 'Milky Way',
   constellation: 'Constellation',
-  star: 'Star'
+  star: 'Star',
+  deepsky: 'Deep sky',
+  meteor: 'Meteor shower'
 };
 
-const QUICK_IDS = ['sunset', 'milky-way-core', 'moon', 'jupiter', 'saturn', 'con-ori', 'con-sco', 'con-cru'];
+const QUICK_IDS = ['sunset', 'milky-way-core', 'moon', 'jupiter', 'dso-m31', 'dso-m42', 'dso-m45', 'con-ori'];
 
 export const TargetFinder: React.FC<TargetFinderProps> = ({
   lat,

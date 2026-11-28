@@ -8,7 +8,12 @@ interface HelpOverlayProps {
 }
 
 const SHORTCUTS: Array<[string, string]> = [
-  ['Space', 'Timelapse'],
+  ['WASD', 'Walk / fly'],
+  ['Space·E', 'Rise'],
+  ['Shift·Q', 'Sink'],
+  ['R', 'Back to origin'],
+  ['K', 'Timelapse'],
+  ['M', 'Meteors'],
   ['C', 'Constellations'],
   ['L', 'Labels'],
   ['H', 'Cinema mode'],
@@ -65,7 +70,7 @@ export const HelpOverlay: React.FC<HelpOverlayProps> = ({ open, firstRun, onClos
           <ZoomIn className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" />
           <span>
             <b className="font-medium">Scroll</b> or <b className="font-medium">pinch</b> to zoom the field of
-            view (35°–102°).
+            view (12°–102°) — zoom in on galaxies and nebulae like a finder scope.
           </span>
         </li>
         <li className="flex gap-2.5">

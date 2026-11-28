@@ -7,10 +7,13 @@ import {
   Clapperboard,
   Eye,
   HelpCircle,
+  Home,
   MapPin,
+  Move3d,
   Orbit,
   RotateCw,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Sparkles
 } from 'lucide-react';
 import {
   BrowserAgentRuntime,
@@ -33,6 +36,7 @@ import { TargetFinder, type TargetGoMode, type TargetGoResult } from './componen
 import { TelemetryPanel } from './components/TelemetryPanel';
 import { TimelineBar } from './components/TimelineBar';
 import { computeCelestialSnapshot } from './lib/astronomy';
+import { activeShowers, nextPeakMs } from './lib/meteors';
 import {
   computeBuildingHorizon,
   fetchNearbyBuildings,
@@ -113,6 +117,8 @@ export default function App() {
   const displayMenuRef = useRef<HTMLDivElement | null>(null);
   const [cameraTarget, setCameraTarget] = useState<CameraTarget | null>(null);
   const [showConstellations, setShowConstellations] = useState(true);
+  const [showMeteors, setShowMeteors] = useState(true);
+  const [resetPositionNonce, setResetPositionNonce] = useState(0);
   const [cinema, setCinema] = useState(false);
   const [cinemaHint, setCinemaHint] = useState(false);
   const [autoPan, setAutoPan] = useState(false);
@@ -314,6 +320,22 @@ export default function App() {
     return interpolateWeatherAt(forecast, currentMs);
   }, [forecast, currentMs]);
 
+  // Meteor showers active at the timeline moment (recomputed per 10 min of timeline)
+  const meteorBucket = Math.floor(currentMs / 600_000);
+  const meteorInfo = useMemo(() => {
+    const ms = meteorBucket * 600_000;
+    return activeShowers(ms)
+      .filter((a) => a.zhrNow >= 2 || Math.abs(a.daysFromPeak) < 3)
+      .slice(0, 3)
+      .map((a) => ({
+        code: a.shower.code,
+        name: a.shower.name,
+        nameJa: a.shower.nameJa,
+        zhr: Math.round(a.zhrNow),
+        peakMs: Math.abs(a.daysFromPeak) < 0.5 ? ms : nextPeakMs(a.shower, ms - 20 * 86400_000)
+      }));
+  }, [meteorBucket]);
+
   const celestial = useMemo(
     () =>
       computeCelestialSnapshot(location.lat, location.lon, terrain.observerElevationM, currentMs, terrain),
@@ -468,7 +490,8 @@ export default function App() {
         if (ms !== fromMs) setCurrentMs(ms);
         aimCamera(
           az,
-          Math.max(target.kind === 'sunset' || target.kind === 'sunrise' ? 4 : 8, alt + (alt < 20 ? 6 : 0)),
+          // Deep-sky objects are framed dead-centre (narrow FOV); others keep a little foreground
+          target.kind === 'deepsky' ? alt : Math.max(target.kind === 'sunset' || target.kind === 'sunrise' ? 4 : 8, alt + (alt < 20 ? 6 : 0)),
           target.fovDeg
         );
         liveStateRef.current = { ...liveStateRef.current, currentMs: ms };
@@ -586,11 +609,11 @@ export default function App() {
       else if (k === 'p') setAutoPan((v) => !v);
       else if (k === 'c') setShowConstellations((v) => !v);
       else if (k === 'l') setShowLabels((v) => !v);
+      else if (k === 'm') setShowMeteors((v) => !v);
       else if (k === '?' || (k === '/' && e.shiftKey)) setHelpOpen((v) => !v);
-      else if (k === ' ') {
-        e.preventDefault();
-        setPlaying((p) => !p);
-      } else return;
+      // Space now flies upward (free move in SkyCanvas); the timelapse lives on K like a video player
+      else if (k === 'k') setPlaying((p) => !p);
+      else return;
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -914,6 +937,8 @@ export default function App() {
         targetMarker={targetMarker}
         viewMode={viewMode}
         cameraTarget={cameraTarget}
+        showMeteors={showMeteors}
+        resetPositionNonce={resetPositionNonce}
       />
 
       {/* Location-change veil: softens the jump while weather/terrain/buildings re-sync */}
@@ -1129,6 +1154,63 @@ export default function App() {
                         </span>
                       </button>
                     )}
+                  </div>
+                </div>
+
+                {/* Meteor showers active at the timeline moment */}
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowMeteors((v) => !v)}
+                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs border transition ${
+                      showMeteors
+                        ? 'bg-amber-300/10 border-amber-300/30 text-slate-100'
+                        : 'bg-[#060912]/45 border-slate-400/15 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-200" /> Meteors
+                    </span>
+                    <kbd className="text-[10px] font-mono-num text-slate-400">M</kbd>
+                  </button>
+                  <div className="px-2.5 text-[10px] leading-relaxed text-slate-400">
+                    {meteorInfo.length === 0 ? (
+                      <span>No major shower active · sporadics only</span>
+                    ) : (
+                      meteorInfo.map((m) => (
+                        <div key={m.code} className="flex items-center justify-between gap-2" title={m.nameJa}>
+                          <span className="truncate text-slate-300">{m.name}</span>
+                          <span className="font-mono-num whitespace-nowrap">
+                            ZHR {m.zhr} · peak{' '}
+                            {new Date(m.peakMs).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                {/* Free move */}
+                <div className="space-y-1">
+                  <span className="text-[10px] font-medium text-slate-400 uppercase tracking-wider">Free Move</span>
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-[10px] bg-[#060912]/45 border border-slate-400/15 text-slate-300">
+                    <span className="flex items-center gap-1.5">
+                      <Move3d className="w-3.5 h-3.5 text-emerald-300" />
+                      <span>
+                        <kbd className="font-mono-num">WASD</kbd> walk · <kbd className="font-mono-num">Space</kbd>/
+                        <kbd className="font-mono-num">E</kbd> up · <kbd className="font-mono-num">Shift</kbd>/
+                        <kbd className="font-mono-num">Q</kbd> down
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setResetPositionNonce((n) => n + 1)}
+                      title="Return to the observation point (R)"
+                      className="flex items-center gap-1 px-1.5 py-0.5 rounded-lg border border-slate-400/20 hover:border-emerald-300/50 hover:text-emerald-200 transition"
+                    >
+                      <Home className="w-3 h-3" />
+                      <kbd className="font-mono-num">R</kbd>
+                    </button>
                   </div>
                 </div>
 

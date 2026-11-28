@@ -1,10 +1,12 @@
 import * as Astronomy from 'astronomy-engine';
 import { BRIGHT_STARS, equToHorizontal, getTerrainAngleAtAzimuth } from './astronomy';
 import { CONSTELLATIONS, constellationCentroid } from './constellations';
+import { DEEP_SKY_OBJECTS, deepSkyFovDeg } from './deepSky';
+import { METEOR_SHOWERS } from './meteors';
 import type { TerrainProfile } from './types';
 
 export type SkyTargetKind =
-  'sun' | 'sunset' | 'sunrise' | 'moon' | 'planet' | 'galactic' | 'constellation' | 'star';
+  'sun' | 'sunset' | 'sunrise' | 'moon' | 'planet' | 'galactic' | 'constellation' | 'star' | 'deepsky' | 'meteor';
 
 export interface SkyTarget {
   id: string;
@@ -55,7 +57,7 @@ const STAR_ALIASES: Record<string, string[]> = {
   Procyon: ['プロキオン'],
   Regulus: ['レグルス'],
   Fomalhaut: ['フォーマルハウト'],
-  'Alnath (Pleione/Alcyone)': ['Pleiades', 'すばる', 'subaru', 'M45', 'seven sisters']
+  'Alnath (Pleione/Alcyone)': ['アルキオネ', 'alcyone']
 };
 
 export const SKY_TARGETS: SkyTarget[] = [
@@ -98,9 +100,27 @@ export const SKY_TARGETS: SkyTarget[] = [
       fovDeg: 64
     };
   }),
+  ...DEEP_SKY_OBJECTS.map((o) => ({
+    id: `dso-${o.id}`,
+    name: o.name,
+    kind: 'deepsky' as const,
+    aliases: [o.nameJa, ...o.designations, o.designations[0].replace(/\s+/g, '')],
+    raHours: o.raHours,
+    decDeg: o.decDeg,
+    fovDeg: deepSkyFovDeg(o)
+  })),
+  ...METEOR_SHOWERS.map((m) => ({
+    id: `meteor-${m.code.toLowerCase()}`,
+    name: `${m.name} radiant`,
+    kind: 'meteor' as const,
+    aliases: [m.nameJa, m.name, m.code, '流星群', 'meteor shower'],
+    raHours: m.raDeg / 15,
+    decDeg: m.decDeg,
+    fovDeg: 90
+  })),
   ...BRIGHT_STARS.filter((s, i) => i < 60 || s.name in STAR_ALIASES).map((s) => ({
     id: `star-${s.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-    name: s.name.startsWith('Alnath (') ? 'Pleiades (Alcyone)' : s.name,
+    name: s.name.startsWith('Alnath (') ? 'Alcyone' : s.name,
     kind: 'star' as const,
     aliases: STAR_ALIASES[s.name] ?? [],
     raHours: s.raHours,
