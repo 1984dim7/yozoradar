@@ -1,5 +1,5 @@
-import React from 'react';
-import { Cloud, Eye, Moon, Mountain, Sparkles, Sun, Sunset } from 'lucide-react';
+import React, { useState } from 'react';
+import { ChevronDown, ChevronUp, Cloud, Eye, Moon, Mountain, Sparkles, Sun, Sunset } from 'lucide-react';
 import type {
   CelestialSnapshot,
   HourlyWeather,
@@ -29,13 +29,16 @@ function CloudBar({ label, pct, color }: { label: string; pct: number; color: st
         <span className="font-mono-num text-slate-200">{pct}%</span>
       </div>
       <div className="h-1.5 rounded-full bg-slate-800/90 overflow-hidden">
-        <div className={`h-full rounded-full transition-all duration-300 ${color}`} style={{ width: `${pct}%` }} />
+        <div
+          className={`h-full rounded-full transition-all duration-300 ${color}`}
+          style={{ width: `${pct}%` }}
+        />
       </div>
     </div>
   );
 }
 
-export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
+const TelemetryBody: React.FC<TelemetryPanelProps> = ({
   weather,
   weatherSource,
   celestial,
@@ -48,10 +51,7 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
   onAimMoon
 }) => {
   return (
-    <aside
-      aria-label="Live Sky Telemetry"
-      className="fixed top-16 right-4 z-20 w-[290px] max-w-[calc(100vw-2rem)] rounded-2xl obs-glass p-3.5 space-y-3 hidden md:block"
-    >
+    <>
       {/* Dual Score Readout: Stargazing vs Sunset */}
       <div className="grid grid-cols-2 gap-2">
         <div className="p-2.5 rounded-xl bg-[#060912]/65 border border-cyan-400/20">
@@ -161,6 +161,62 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
           <Moon className="w-3 h-3" /> Moon
         </button>
       </div>
-    </aside>
+    </>
+  );
+};
+
+export const TelemetryPanel: React.FC<TelemetryPanelProps> = (props) => {
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const { weather, celestial, scores, lightPollution } = props;
+  return (
+    <>
+      <aside
+        aria-label="Live Sky Telemetry"
+        className="fixed top-16 right-4 z-20 w-[290px] max-w-[calc(100vw-2rem)] rounded-2xl obs-glass p-3.5 space-y-3 hidden md:block"
+      >
+        <TelemetryBody {...props} />
+      </aside>
+
+      {/* Mobile: always-visible compact strip that expands into the full panel as a sheet */}
+      <aside
+        aria-label="Live Sky Telemetry (compact)"
+        className="md:hidden fixed left-3 right-3 z-20 bottom-[calc(var(--timeline-h,132px)+10px)] rounded-2xl obs-glass overflow-hidden"
+      >
+        {mobileOpen && (
+          <div className="p-3 space-y-3 max-h-[46vh] overflow-y-auto obs-scroll border-b border-slate-400/15">
+            <TelemetryBody {...props} />
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => setMobileOpen((v) => !v)}
+          aria-expanded={mobileOpen}
+          className="w-full flex items-center gap-2.5 px-3 py-2 text-[11px] font-mono-num text-slate-200"
+        >
+          <span className="flex items-center gap-1 text-cyan-300">
+            <Sparkles className="w-3 h-3" />
+            {scores.stargazingScore}
+          </span>
+          <span className="flex items-center gap-1 text-amber-300">
+            <Sunset className="w-3 h-3" />
+            {scores.sunsetGlowScore}
+          </span>
+          <span className="flex items-center gap-1" title="Cloud low / mid / high">
+            <Cloud className="w-3 h-3 text-sky-300" />
+            <span className="text-rose-300">{weather.cloudLow}</span>/
+            <span className="text-sky-300">{weather.cloudMid}</span>/
+            <span className="text-amber-200">{weather.cloudHigh}</span>
+          </span>
+          <span className="flex items-center gap-1">
+            <Moon className="w-3 h-3 text-slate-300" />
+            {Math.round(celestial.moon.illumination * 100)}%
+          </span>
+          <span className="text-amber-300">B{lightPollution.bortle}</span>
+          <span className="ml-auto text-slate-400">
+            {mobileOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+          </span>
+        </button>
+      </aside>
+    </>
   );
 };

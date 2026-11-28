@@ -1,6 +1,16 @@
 {
   "version": 1,
   "networks": {
-    "prestar_sky_observatory": {}
+    "prestar_sky_observatory": {
+      "peers": [
+        {
+          "alias": "aurora_space_weather_desk",
+          "url": "./peers/aurora-desk/agent-manifest.json",
+          "network": "aurora_space_weather_desk",
+          "front_man": "aurora_forecaster",
+          "description": "Demo peer network (separate WWAW manifest) that explains aurora visibility, Kp index thresholds by geomagnetic latitude, and space-weather viewing tips."
+        }
+      ]
+    }
   }
 }

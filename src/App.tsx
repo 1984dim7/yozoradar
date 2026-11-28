@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, Building2, Camera, Eye, EyeOff, MapPin, Sparkles, Sunset } from 'lucide-react';
+import {
+  Bot,
+  Building2,
+  Camera,
+  Clapperboard,
+  Eye,
+  EyeOff,
+  HelpCircle,
+  MapPin,
+  Orbit,
+  RotateCw
+} from 'lucide-react';
 import {
   BrowserAgentRuntime,
   loadAgentArtifacts,
@@ -8,26 +19,64 @@ import {
   type AgentNetworkSpec,
   type AgentTraceStep,
   type ByokProfile,
+  type PeerConsentRequest,
+  type PeerLink,
   type SiteActionHandlers
 } from './agent/runtime';
 import { AgentPanel } from './components/AgentPanel';
+import { HelpOverlay } from './components/HelpOverlay';
 import { LocationDrawer } from './components/LocationDrawer';
-import { SkyCanvas, type CameraTarget } from './components/SkyCanvas';
+import { PeerConsentModal } from './components/PeerConsentModal';
+import { SkyCanvas, type CameraTarget, type TargetMarker } from './components/SkyCanvas';
+import { TargetFinder, type TargetGoMode, type TargetGoResult } from './components/TargetFinder';
 import { TelemetryPanel } from './components/TelemetryPanel';
 import { TimelineBar } from './components/TimelineBar';
 import { computeCelestialSnapshot } from './lib/astronomy';
-import { fetchNearbyBuildings, type BuildingFootprint } from './lib/buildings';
+import { computeBuildingHorizon, fetchNearbyBuildings, type BuildingFootprint } from './lib/buildings';
+import { loadLightGrid } from './lib/lightGrid';
 import { estimateLightPollution } from './lib/lightPollution';
+import {
+  GEO_SATELLITES,
+  coveringSatellite,
+  fetchGibsLatestTime,
+  fetchLatestRadarFrame,
+  liveSkyLinks,
+  type MapOverlay
+} from './lib/liveClouds';
 import { scanNearbyClearSkies } from './lib/nearbySpots';
 import { PRESET_LOCATIONS } from './lib/presets';
+import {
+  findNextSunEvent,
+  findNextVisible,
+  getTargetById,
+  makeHorizonFn,
+  resolveTarget,
+  targetHorizontal,
+  targetNeedsDark,
+  type SkyTarget
+} from './lib/targets';
 import { createFlatTerrain, fetchTerrainProfile } from './lib/terrain';
 import type { ObserverLocation, TerrainProfile, WeatherForecast } from './lib/types';
-import {
-  computeSkyScores,
-  fetchWeatherForecast,
-  findBestWindows,
-  interpolateWeatherAt
-} from './lib/weather';
+import { computeSkyScores, fetchWeatherForecast, findBestWindows, interpolateWeatherAt } from './lib/weather';
+
+const HELP_SEEN_KEY = 'prestar.help.seen.v1';
+
+function readHelpSeen(): boolean {
+  try {
+    return localStorage.getItem(HELP_SEEN_KEY) === '1';
+  } catch {
+    return true;
+  }
+}
+
+function formatShortTime(ms: number): string {
+  return new Date(ms).toLocaleString(undefined, {
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  });
+}
 
 export default function App() {
   const [location, setLocation] = useState<ObserverLocation>(PRESET_LOCATIONS[0]);
@@ -45,6 +94,18 @@ export default function App() {
   const [locationOpen, setLocationOpen] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
   const [cameraTarget, setCameraTarget] = useState<CameraTarget | null>(null);
+  const [showConstellations, setShowConstellations] = useState(true);
+  const [cinema, setCinema] = useState(false);
+  const [cinemaHint, setCinemaHint] = useState(false);
+  const [autoPan, setAutoPan] = useState(false);
+  const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
+  const [mapOverlay, setMapOverlay] = useState<MapOverlay>('none');
+  const [lightGridReady, setLightGridReady] = useState(false);
+  const [helpFirstRun] = useState(() => !readHelpSeen());
+  const [helpOpen, setHelpOpen] = useState(() => !readHelpSeen());
+  const [peers, setPeers] = useState<PeerLink[]>([]);
+  const [consentRequest, setConsentRequest] = useState<PeerConsentRequest | null>(null);
+  const consentResolverRef = useRef<((allow: boolean) => void) | null>(null);
 
   // Open Agentic Web state
   const [manifest, setManifest] = useState<AgentManifest | null>(null);
@@ -54,43 +115,52 @@ export default function App() {
   // Load Open Agentic Web manifest & network
   useEffect(() => {
     loadAgentArtifacts()
-      .then(({ manifest: m, network: n }) => {
+      .then(({ manifest: m, network: n, peers: p }) => {
         setManifest(m);
         setNetwork(n);
+        setPeers(p);
       })
       .catch(() => {
         // Non-fatal if static preview fails
       });
   }, []);
 
+  // Bundled NASA VIIRS night-lights grid (0.27 MB) — city model is used until it decodes
+  useEffect(() => {
+    let active = true;
+    loadLightGrid().then((grid) => {
+      if (active && grid) setLightGridReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Fetch weather, terrain, & nearby OSM buildings whenever location changes
   const syncLocationData = useCallback(async (loc: ObserverLocation) => {
     setLoadingData(true);
-    const [wx, terr, bldg] = await Promise.all([
+    const [wx, terr] = await Promise.all([
       fetchWeatherForecast(loc.lat, loc.lon),
-      fetchTerrainProfile(loc.lat, loc.lon),
-      fetchNearbyBuildings(loc.lat, loc.lon)
+      fetchTerrainProfile(loc.lat, loc.lon)
     ]);
     const finalTerr: TerrainProfile =
-      loc.elevationOverride !== undefined
-        ? { ...terr, observerElevationM: loc.elevationOverride }
-        : terr;
+      loc.elevationOverride !== undefined ? { ...terr, observerElevationM: loc.elevationOverride } : terr;
 
     setForecast(wx);
     setTerrain(finalTerr);
-    setBuildings(bldg.buildings);
     setLoadingData(false);
     return { wx, terr: finalTerr };
   }, []);
 
+  // Weather + terrain gate the "Syncing sky" veil; OSM buildings (slow public Overpass) stream in afterwards
   useEffect(() => {
     let active = true;
     setLoadingData(true);
+    setBuildings([]);
     Promise.all([
       fetchWeatherForecast(location.lat, location.lon),
-      fetchTerrainProfile(location.lat, location.lon),
-      fetchNearbyBuildings(location.lat, location.lon)
-    ]).then(([wx, terr, bldg]) => {
+      fetchTerrainProfile(location.lat, location.lon)
+    ]).then(([wx, terr]) => {
       if (!active) return;
       const finalTerr =
         location.elevationOverride !== undefined
@@ -98,8 +168,10 @@ export default function App() {
           : terr;
       setForecast(wx);
       setTerrain(finalTerr);
-      setBuildings(bldg.buildings);
       setLoadingData(false);
+    });
+    fetchNearbyBuildings(location.lat, location.lon).then((bldg) => {
+      if (active) setBuildings(bldg.buildings);
     });
     return () => {
       active = false;
@@ -121,12 +193,13 @@ export default function App() {
   }, [playing, forecast]);
 
   const minMs = forecast?.hourly[0]?.timestampMs ?? Date.now();
-  const maxMs =
-    forecast?.hourly[forecast.hourly.length - 1]?.timestampMs ?? Date.now() + 72 * 3600_000;
+  const maxMs = forecast?.hourly[forecast.hourly.length - 1]?.timestampMs ?? Date.now() + 72 * 3600_000;
 
   const lightPollution = useMemo(
-    () => estimateLightPollution(location.lat, location.lon, bortleOverride),
-    [location.lat, location.lon, bortleOverride]
+    () => estimateLightPollution(location.lat, location.lon, bortleOverride, terrain.observerElevationM),
+    // lightGridReady re-runs the estimate once the VIIRS grid is decoded
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [location.lat, location.lon, bortleOverride, terrain.observerElevationM, lightGridReady]
   );
 
   const activeWeather = useMemo(() => {
@@ -150,13 +223,7 @@ export default function App() {
 
   const celestial = useMemo(
     () =>
-      computeCelestialSnapshot(
-        location.lat,
-        location.lon,
-        terrain.observerElevationM,
-        currentMs,
-        terrain
-      ),
+      computeCelestialSnapshot(location.lat, location.lon, terrain.observerElevationM, currentMs, terrain),
     [location.lat, location.lon, terrain, currentMs]
   );
 
@@ -192,6 +259,20 @@ export default function App() {
     );
   }, [forecast, location.lat, location.lon, terrain.observerElevationM, lightPollution.bortle]);
 
+  const buildingHorizon = useMemo(
+    () => (showBuildings && buildings.length > 0 ? computeBuildingHorizon(buildings) : null),
+    [buildings, showBuildings]
+  );
+  const horizonFn = useMemo(() => makeHorizonFn(terrain, buildingHorizon), [terrain, buildingHorizon]);
+
+  const targetMarker: TargetMarker | null = useMemo(() => {
+    const t = activeTargetId ? getTargetById(activeTargetId) : null;
+    if (!t || t.kind === 'sunset' || t.kind === 'sunrise' || t.kind === 'sun' || t.kind === 'moon')
+      return null;
+    const pos = targetHorizontal(t, location.lat, location.lon, terrain.observerElevationM, currentMs);
+    return { name: t.name, ...pos };
+  }, [activeTargetId, location.lat, location.lon, terrain.observerElevationM, currentMs]);
+
   // Ref snapshot so sequential multi-agent tool calls always see live updated state
   const liveStateRef = useRef({
     location,
@@ -203,7 +284,10 @@ export default function App() {
     activeWeather,
     celestial,
     scores,
-    bestWindows
+    bestWindows,
+    horizonFn,
+    minMs,
+    maxMs
   });
   liveStateRef.current = {
     location,
@@ -215,7 +299,10 @@ export default function App() {
     activeWeather,
     celestial,
     scores,
-    bestWindows
+    bestWindows,
+    horizonFn,
+    minMs,
+    maxMs
   };
 
   const aimCamera = useCallback((azimuthDeg: number, altitudeDeg: number, fovDeg?: number) => {
@@ -245,9 +332,7 @@ export default function App() {
   const handleJumpNextSunset = useCallback(() => {
     setPlaying(false);
     const targetMs =
-      bestWindows.bestSunsetHour?.timestampMs ??
-      celestial.nextSunsetMs ??
-      currentMs + 3 * 3600_000;
+      bestWindows.bestSunsetHour?.timestampMs ?? celestial.nextSunsetMs ?? currentMs + 3 * 3600_000;
     setCurrentMs(targetMs);
     const snap = computeCelestialSnapshot(
       location.lat,
@@ -257,7 +342,177 @@ export default function App() {
       terrain
     );
     aimCamera(snap.sun.azimuthDeg, Math.max(8, snap.sun.altitudeDeg + 7));
-  }, [bestWindows.bestSunsetHour, celestial.nextSunsetMs, currentMs, location.lat, location.lon, terrain, aimCamera]);
+  }, [
+    bestWindows.bestSunsetHour,
+    celestial.nextSunsetMs,
+    currentMs,
+    location.lat,
+    location.lon,
+    terrain,
+    aimCamera
+  ]);
+
+  /**
+   * Shared by the Find popover and the aim_at_target agent tool: aims the camera at a target, jumping
+   * the clock when it is below the real terrain/building skyline (or when darkness is required).
+   */
+  const goToTarget = useCallback(
+    (target: SkyTarget, mode: TargetGoMode): TargetGoResult & { data?: Record<string, unknown> } => {
+      const s = liveStateRef.current;
+      const { lat, lon } = s.location;
+      const elev = s.terrain.observerElevationM;
+      const fromMs = s.currentMs;
+      const windowHours = Math.max(1, (s.maxMs - fromMs) / 3600_000);
+      setPlaying(false);
+      setActiveTargetId(target.id);
+
+      const apply = (ms: number, az: number, alt: number, note: string) => {
+        if (ms !== fromMs) setCurrentMs(ms);
+        aimCamera(
+          az,
+          Math.max(target.kind === 'sunset' || target.kind === 'sunrise' ? 4 : 8, alt + (alt < 20 ? 6 : 0)),
+          target.fovDeg
+        );
+        liveStateRef.current = { ...liveStateRef.current, currentMs: ms };
+        return {
+          ok: true,
+          message: note,
+          data: {
+            target: target.name,
+            kind: target.kind,
+            timestampUtc: new Date(ms).toISOString(),
+            jumpedClock: ms !== fromMs,
+            azimuthDeg: Math.round(az * 10) / 10,
+            altitudeDeg: Math.round(alt * 10) / 10,
+            skylineDeg: Math.round(s.horizonFn(az) * 10) / 10,
+            note
+          }
+        };
+      };
+
+      if (target.kind === 'sunset' || target.kind === 'sunrise') {
+        const ev = findNextSunEvent(target.kind, lat, lon, elev, fromMs, s.horizonFn, windowHours);
+        if (!ev)
+          return { ok: false, message: `No ${target.kind} over the local skyline in the forecast window.` };
+        return apply(
+          ev.timestampMs,
+          ev.azimuthDeg,
+          ev.altitudeDeg,
+          `${target.name} over the ${ev.horizonDeg > 0.5 ? `${ev.horizonDeg.toFixed(1)}° skyline` : 'horizon'} · ${formatShortTime(ev.timestampMs)}`
+        );
+      }
+
+      const now = targetHorizontal(target, lat, lon, elev, fromMs);
+      const skylineNow = s.horizonFn(now.azimuthDeg);
+      const upNow = now.altitudeDeg > skylineNow + 1;
+      const darkNow = s.celestial.sun.altitudeDeg < -12;
+
+      if (mode === 'now' || (mode === 'auto' && upNow && (darkNow || !targetNeedsDark(target)))) {
+        return apply(
+          fromMs,
+          now.azimuthDeg,
+          now.altitudeDeg,
+          upNow
+            ? `${target.name} is up now at ${now.altitudeDeg.toFixed(0)}° (az ${now.azimuthDeg.toFixed(0)}°).`
+            : `${target.name} is below the skyline right now (${now.altitudeDeg.toFixed(0)}° vs ${skylineNow.toFixed(0)}° ridge) — try "Next rise".`
+        );
+      }
+
+      const wantDark = mode === 'next_dark' || (mode === 'auto' && targetNeedsDark(target));
+      let ev = findNextVisible(target, lat, lon, elev, fromMs, s.horizonFn, {
+        maxHours: windowHours,
+        requireDark: wantDark
+      });
+      let note = '';
+      if (!ev && wantDark) {
+        ev = findNextVisible(target, lat, lon, elev, fromMs, s.horizonFn, { maxHours: windowHours });
+        note = ' (no fully dark window in range — showing next rise)';
+      }
+      if (!ev) {
+        return {
+          ok: false,
+          message: `${target.name} does not clear the local skyline within the ${Math.round(windowHours)}h forecast window here.`
+        };
+      }
+      const label =
+        ev.timestampMs === fromMs
+          ? `${target.name} is visible now at ${ev.altitudeDeg.toFixed(0)}°`
+          : `${wantDark && !note ? 'Next dark-sky view' : 'Clears the skyline'} · ${formatShortTime(ev.timestampMs)} at ${ev.altitudeDeg.toFixed(0)}° alt`;
+      return apply(ev.timestampMs, ev.azimuthDeg, ev.altitudeDeg, label + note);
+    },
+    [aimCamera]
+  );
+
+  const openCrosscheck = useCallback(() => {
+    setMapOverlay('ir');
+    setLocationOpen(true);
+  }, []);
+
+  const toggleCinema = useCallback((next?: boolean) => {
+    setCinema((c) => {
+      const v = next ?? !c;
+      if (v) {
+        setLocationOpen(false);
+        setAgentOpen(false);
+        setHelpOpen(false);
+        setCinemaHint(true);
+      }
+      return v;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!cinemaHint) return;
+    const t = window.setTimeout(() => setCinemaHint(false), 2600);
+    return () => window.clearTimeout(t);
+  }, [cinemaHint]);
+
+  const closeHelp = useCallback(() => {
+    setHelpOpen(false);
+    try {
+      localStorage.setItem(HELP_SEEN_KEY, '1');
+    } catch {
+      // storage unavailable — hint simply shows again next visit
+    }
+  }, []);
+
+  // Global keyboard shortcuts (ignored while typing in inputs)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k === 'h') toggleCinema();
+      else if (k === 'escape' && cinema) toggleCinema(false);
+      else if (k === 'p') setAutoPan((v) => !v);
+      else if (k === 'c') setShowConstellations((v) => !v);
+      else if (k === 'l') setShowLabels((v) => !v);
+      else if (k === '?' || (k === '/' && e.shiftKey)) setHelpOpen((v) => !v);
+      else if (k === ' ') {
+        e.preventDefault();
+        setPlaying((p) => !p);
+      } else return;
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [toggleCinema, cinema]);
+
+  const requestPeerConsent = useCallback(
+    (req: PeerConsentRequest) =>
+      new Promise<boolean>((resolve) => {
+        consentResolverRef.current?.(false);
+        consentResolverRef.current = resolve;
+        setConsentRequest(req);
+      }),
+    []
+  );
+
+  const decidePeerConsent = useCallback((allow: boolean) => {
+    consentResolverRef.current?.(allow);
+    consentResolverRef.current = null;
+    setConsentRequest(null);
+  }, []);
 
   // Site Actions exposed to Open Agentic Web browser runtime
   const siteActions: SiteActionHandlers = useMemo(
@@ -422,9 +677,54 @@ export default function App() {
           origin: s.location.name,
           topRecommendations: spots.slice(0, 5)
         };
+      },
+      aim_at_target: async ({ target, when }) => {
+        const t = resolveTarget(String(target ?? ''));
+        if (!t) {
+          return {
+            error: `Unknown target "${target}". Try a constellation, planet, bright star, Moon, Milky Way Core, sunset or sunrise.`
+          };
+        }
+        const res = goToTarget(t, when ?? 'auto');
+        return res.ok
+          ? (res.data ?? { message: res.message })
+          : { target: t.name, visible: false, message: res.message };
+      },
+      set_display_options: async (opts) => {
+        if (typeof opts.constellations === 'boolean') setShowConstellations(opts.constellations);
+        if (typeof opts.labels === 'boolean') setShowLabels(opts.labels);
+        if (typeof opts.buildings === 'boolean') setShowBuildings(opts.buildings);
+        if (opts.viewMode === 'eye' || opts.viewMode === 'photo') setViewMode(opts.viewMode);
+        if (typeof opts.autoPan === 'boolean') setAutoPan(opts.autoPan);
+        if (typeof opts.cinema === 'boolean') toggleCinema(opts.cinema);
+        return { applied: opts, hint: opts.cinema ? 'Press H or Esc to exit Cinema mode.' : undefined };
+      },
+      get_live_cloud_crosscheck: async () => {
+        const s = liveStateRef.current;
+        const sat = coveringSatellite(s.location.lat, s.location.lon);
+        const [irTime, radar] = await Promise.all([
+          sat ? fetchGibsLatestTime(sat.layer) : Promise.resolve(null),
+          fetchLatestRadarFrame()
+        ]);
+        openCrosscheck();
+        return {
+          location: s.location.name,
+          satellite: sat
+            ? { name: sat.label, layer: sat.layer, latestFrameUtc: irTime, source: 'NASA GIBS (keyless)' }
+            : { name: null, note: 'No GIBS geostationary IR over this longitude; Meteosat is not on GIBS.' },
+          availableSatellites: GEO_SATELLITES.map((g) => g.label),
+          radarLatestFrameUtc: radar ? new Date(radar.timeMs).toISOString() : null,
+          simulatedCloudsNow: {
+            lowPct: s.activeWeather.cloudLow,
+            midPct: s.activeWeather.cloudMid,
+            highPct: s.activeWeather.cloudHigh
+          },
+          links: liveSkyLinks(s.location.lat, s.location.lon),
+          uiAction: 'Opened the map drawer with the live satellite IR overlay.'
+        };
       }
     }),
-    [aimCamera, syncLocationData]
+    [aimCamera, syncLocationData, goToTarget, toggleCinema, openCrosscheck]
   );
 
   const handleRunAgentPrompt = useCallback(
@@ -435,21 +735,19 @@ export default function App() {
             name: 'sky_concierge',
             instructions:
               'You are the Sky Concierge for Prestar. Use get_sky_report, find_best_window, set_location, set_time, and set_camera_view.',
-            tools: [
-              'get_sky_report',
-              'set_location',
-              'set_time',
-              'set_camera_view',
-              'find_best_window'
-            ]
+            tools: ['get_sky_report', 'set_location', 'set_time', 'set_camera_view', 'find_best_window']
           }
         ]
       };
       const frontName = manifest?.networks[0]?.front_man ?? 'sky_concierge';
-      const runtime = new BrowserAgentRuntime(netSpec, frontName, siteActions);
+      const runtime = new BrowserAgentRuntime(netSpec, frontName, siteActions, {
+        peers,
+        requestPeerConsent,
+        denyOrigins: manifest?.peer_policy?.deny_origins ?? []
+      });
       return runtime.run(prompt, byok, onTrace);
     },
-    [network, manifest, siteActions, byok]
+    [network, manifest, siteActions, byok, peers, requestPeerConsent]
   );
 
   const handleRunKeylessBrief = useCallback(async () => {
@@ -488,6 +786,14 @@ export default function App() {
     ].join('\n');
   }, []);
 
+  const hudHidden = cinema;
+  const toolBtn = (active: boolean) =>
+    `flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
+      active
+        ? 'border-cyan-400/55 text-cyan-200 bg-cyan-400/15'
+        : 'border-slate-400/20 text-slate-200 hover:border-cyan-400/40'
+    }`;
+
   return (
     <div className="relative w-full h-full bg-[#060912] overflow-hidden">
       {/* Full-Viewport 3D Sky & Terrain Renderer */}
@@ -501,107 +807,189 @@ export default function App() {
         buildings={buildings}
         showBuildings={showBuildings}
         showLabels={showLabels}
+        showConstellations={showConstellations}
+        cinema={cinema}
+        autoPan={autoPan}
+        targetMarker={targetMarker}
         viewMode={viewMode}
         cameraTarget={cameraTarget}
       />
 
-      {/* Top Left Brand & Observatory Controls */}
-      <header className="fixed top-3 left-4 z-20 flex flex-wrap items-center gap-2 max-w-[calc(100vw-2rem)]">
-        <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-2xl obs-glass">
-          <div className="w-2 h-2 rounded-full bg-cyan-300 shadow-[0_0_8px_#67e8f9]" />
-          <div>
-            <h1 className="font-display text-sm font-bold tracking-tight text-slate-50 leading-none">
-              Prestar
-            </h1>
-            <p className="text-[10px] font-mono-num text-slate-400 leading-tight mt-0.5">
-              {location.name} · {location.lat.toFixed(2)}°, {location.lon.toFixed(2)}°
-            </p>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setLocationOpen((v) => !v)}
-          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
-            locationOpen
-              ? 'border-cyan-400/55 text-cyan-200 bg-cyan-400/15'
-              : 'border-slate-400/20 text-slate-200 hover:border-cyan-400/40'
-          }`}
-        >
-          <MapPin className="w-3.5 h-3.5 text-cyan-300" />
-          <span>Location</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setShowLabels((v) => !v)}
-          title="Toggle star and planet labels"
-          className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-slate-400/20 text-slate-200 hover:border-cyan-400/40 transition obs-glass"
-        >
-          {showLabels ? <Eye className="w-3.5 h-3.5 text-sky-300" /> : <EyeOff className="w-3.5 h-3.5 text-slate-400" />}
-          <span className="hidden sm:inline">Labels</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setShowBuildings((v) => !v)}
-          title={`Toggle 3D OSM buildings (${buildings.length} loaded)`}
-          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
-            showBuildings
-              ? 'border-slate-400/20 text-slate-200 hover:border-cyan-400/40'
-              : 'border-slate-400/15 text-slate-400'
-          }`}
-        >
-          <Building2 className={`w-3.5 h-3.5 ${showBuildings ? 'text-amber-300' : 'text-slate-500'}`} />
-          <span className="hidden sm:inline">
-            Buildings{buildings.length > 0 ? ` (${buildings.length})` : ''}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setViewMode((m) => (m === 'eye' ? 'photo' : 'eye'))}
-          title="Switch between realistic Naked-Eye darkness and Long-Exposure Astrophotography sensitivity"
-          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
-            viewMode === 'photo'
-              ? 'border-indigo-400/50 text-indigo-200 bg-indigo-400/15'
-              : 'border-slate-400/20 text-slate-200 hover:border-cyan-400/40'
-          }`}
-        >
-          <Camera className={`w-3.5 h-3.5 ${viewMode === 'photo' ? 'text-indigo-300' : 'text-slate-300'}`} />
-          <span className="hidden sm:inline">{viewMode === 'photo' ? 'Photo' : 'Eye'}</span>
-        </button>
-
-        {/* Mobile quick score pill */}
-        <div className="flex md:hidden items-center gap-2 px-2.5 py-2 rounded-xl obs-glass text-[11px] font-mono-num">
-          <span className="text-cyan-300 flex items-center gap-1">
-            <Sparkles className="w-3 h-3" /> {scores.stargazingScore}
-          </span>
-          <span className="text-amber-300 flex items-center gap-1">
-            <Sunset className="w-3 h-3" /> {scores.sunsetGlowScore}
-          </span>
-        </div>
-      </header>
-
-      {/* Top Right Agent Toggle */}
-      <div className="fixed top-3 right-4 z-20 flex items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setAgentOpen((v) => !v)}
-          className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
-            agentOpen
-              ? 'border-cyan-400/55 text-cyan-200 bg-cyan-400/15'
-              : 'border-slate-400/20 text-slate-100 hover:border-cyan-400/45'
-          }`}
-        >
-          <Bot className="w-4 h-4 text-cyan-300" />
-          <span>Sky Agent</span>
-        </button>
+      {/* Location-change veil: softens the jump while weather/terrain/buildings re-sync */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none fixed inset-0 z-10 bg-[#060912] transition-opacity duration-700 ${
+          loadingData ? 'opacity-55' : 'opacity-0'
+        }`}
+      />
+      <div
+        role="status"
+        aria-live="polite"
+        className={`pointer-events-none fixed left-1/2 top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 px-3.5 py-2 rounded-xl obs-glass text-xs text-slate-200 transition-all duration-500 ${
+          loadingData && !hudHidden ? 'opacity-100 scale-100' : 'opacity-0 scale-95'
+        }`}
+      >
+        <span className="inline-block w-1.5 h-1.5 mr-2 rounded-full bg-cyan-300 animate-pulse align-middle" />
+        Syncing sky · {location.name}
       </div>
+
+      {/* Top bar: brand + observatory controls (left, wraps) · help + agent (right) */}
+      <div
+        className={`fixed top-3 left-3 right-3 md:left-4 md:right-4 z-20 flex flex-wrap md:flex-nowrap items-start gap-1.5 sm:gap-2 transition-all duration-500 ${
+          hudHidden ? 'opacity-0 -translate-y-3 pointer-events-none' : 'opacity-100'
+        }`}
+      >
+        <header className="contents">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 order-1">
+            <div className="flex items-center gap-2.5 px-3 py-2 rounded-2xl obs-glass min-w-0 max-w-[60vw] sm:max-w-none">
+              <div className="w-2 h-2 shrink-0 rounded-full bg-cyan-300 shadow-[0_0_8px_#67e8f9]" />
+              <div className="min-w-0">
+                <h1 className="font-display text-sm font-bold tracking-tight text-slate-50 leading-none">
+                  Prestar
+                </h1>
+                <p className="text-[10px] font-mono-num text-slate-400 leading-tight mt-0.5 truncate">
+                  {location.name}
+                  <span className="hidden sm:inline">
+                    {' '}
+                    · {location.lat.toFixed(2)}°, {location.lon.toFixed(2)}°
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setLocationOpen((v) => !v)}
+              className={toolBtn(locationOpen)}
+            >
+              <MapPin className="w-3.5 h-3.5 text-cyan-300" />
+              <span className="hidden sm:inline">Location</span>
+            </button>
+          </div>
+
+          {/* Toolbar: own full-width row on phones, inline on desktop */}
+          <div className="flex flex-nowrap md:flex-wrap items-center gap-1.5 sm:gap-2 w-full md:w-auto order-3 md:order-2">
+            <TargetFinder
+              lat={location.lat}
+              lon={location.lon}
+              elevationM={terrain.observerElevationM}
+              currentMs={currentMs}
+              horizon={horizonFn}
+              activeTargetId={activeTargetId}
+              onGo={goToTarget}
+              onClear={() => setActiveTargetId(null)}
+            />
+
+            <button
+              type="button"
+              onClick={() => setShowConstellations((v) => !v)}
+              title="Toggle constellation stick figures (C)"
+              aria-pressed={showConstellations}
+              className={toolBtn(showConstellations)}
+            >
+              <Orbit className={`w-3.5 h-3.5 ${showConstellations ? 'text-sky-300' : 'text-slate-400'}`} />
+              <span className="hidden 2xl:inline">Constellations</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowLabels((v) => !v)}
+              title="Toggle star and planet labels (L)"
+              aria-pressed={showLabels}
+              className={toolBtn(false)}
+            >
+              {showLabels ? (
+                <Eye className="w-3.5 h-3.5 text-sky-300" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+              )}
+              <span className="hidden 2xl:inline">Labels</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowBuildings((v) => !v)}
+              title={`Toggle 3D OSM buildings (${buildings.length} loaded)`}
+              aria-pressed={showBuildings}
+              className={toolBtn(false)}
+            >
+              <Building2 className={`w-3.5 h-3.5 ${showBuildings ? 'text-amber-300' : 'text-slate-500'}`} />
+              <span className="hidden 2xl:inline">
+                Buildings{buildings.length > 0 ? ` (${buildings.length})` : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setViewMode((m) => (m === 'eye' ? 'photo' : 'eye'))}
+              title="Switch between realistic Naked-Eye darkness and Long-Exposure Astrophotography sensitivity"
+              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
+                viewMode === 'photo'
+                  ? 'border-indigo-400/50 text-indigo-200 bg-indigo-400/15'
+                  : 'border-slate-400/20 text-slate-200 hover:border-cyan-400/40'
+              }`}
+            >
+              <Camera
+                className={`w-3.5 h-3.5 ${viewMode === 'photo' ? 'text-indigo-300' : 'text-slate-300'}`}
+              />
+              <span>{viewMode === 'photo' ? 'Photo' : 'Eye'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAutoPan((v) => !v)}
+              title="Slow auto-pan for timelapse recordings (P)"
+              aria-pressed={autoPan}
+              className={toolBtn(autoPan)}
+            >
+              <RotateCw
+                className={`w-3.5 h-3.5 ${autoPan ? 'text-cyan-300 animate-[spin_6s_linear_infinite]' : 'text-slate-300'}`}
+              />
+              <span className="hidden 2xl:inline">Auto-pan</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => toggleCinema(true)}
+              title="Cinema mode — hide all overlays for recording (H)"
+              className={toolBtn(false)}
+            >
+              <Clapperboard className="w-3.5 h-3.5 text-rose-300" />
+              <span className="hidden 2xl:inline">Cinema</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-auto order-2 md:order-3">
+          <button
+            type="button"
+            onClick={() => setHelpOpen((v) => !v)}
+            aria-label="Help and controls"
+            title="Help & keyboard shortcuts (?)"
+            className={toolBtn(helpOpen)}
+          >
+            <HelpCircle className="w-4 h-4 text-slate-200" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setAgentOpen((v) => !v)}
+            className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
+              agentOpen
+                ? 'border-cyan-400/55 text-cyan-200 bg-cyan-400/15'
+                : 'border-slate-400/20 text-slate-100 hover:border-cyan-400/45'
+            }`}
+          >
+            <Bot className="w-4 h-4 text-cyan-300" />
+            <span className="hidden sm:inline">Sky Agent</span>
+          </button>
+        </div>
+      </div>
+
+      <HelpOverlay open={helpOpen && !hudHidden} firstRun={helpFirstRun} onClose={closeHelp} />
 
       {/* Collapsible Location + MapLibre Drawer */}
       <LocationDrawer
-        open={locationOpen}
+        open={locationOpen && !hudHidden}
         onClose={() => setLocationOpen(false)}
         location={location}
         currentMs={currentMs}
@@ -610,29 +998,52 @@ export default function App() {
         onSelectLocation={(loc) => {
           setLocation(loc);
           setBortleOverride(undefined);
+          setActiveTargetId(null);
         }}
         onChangeBortleOverride={setBortleOverride}
+        overlay={mapOverlay}
+        onChangeOverlay={setMapOverlay}
       />
 
-      {/* Right Live Telemetry HUD */}
-      <TelemetryPanel
-        weather={activeWeather}
-        weatherSource={forecast?.source ?? 'fallback'}
-        celestial={celestial}
-        scores={scores}
-        lightPollution={lightPollution}
-        terrain={terrain}
-        loadingData={loadingData}
-        onAimSunset={() => aimCamera(celestial.sun.azimuthDeg, Math.max(6, celestial.sun.altitudeDeg))}
-        onAimMilkyWay={() =>
-          aimCamera(celestial.galacticCore.azimuthDeg, Math.max(16, celestial.galacticCore.altitudeDeg))
-        }
-        onAimMoon={() => aimCamera(celestial.moon.azimuthDeg, Math.max(10, celestial.moon.altitudeDeg))}
-      />
+      <div
+        className={`transition-opacity duration-500 ${hudHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+      >
+        {/* Right Live Telemetry HUD (desktop) + compact strip (mobile) */}
+        <TelemetryPanel
+          weather={activeWeather}
+          weatherSource={forecast?.source ?? 'fallback'}
+          celestial={celestial}
+          scores={scores}
+          lightPollution={lightPollution}
+          terrain={terrain}
+          loadingData={loadingData}
+          onAimSunset={() => aimCamera(celestial.sun.azimuthDeg, Math.max(6, celestial.sun.altitudeDeg))}
+          onAimMilkyWay={() =>
+            aimCamera(celestial.galacticCore.azimuthDeg, Math.max(16, celestial.galacticCore.altitudeDeg))
+          }
+          onAimMoon={() => aimCamera(celestial.moon.azimuthDeg, Math.max(10, celestial.moon.altitudeDeg))}
+        />
 
-      {/* Open Agentic Web Concierge Drawer */}
+        {/* Bottom 72-Hour Timeline & Quick Jump Bar */}
+        <TimelineBar
+          minMs={minMs}
+          maxMs={maxMs}
+          currentMs={currentMs}
+          playing={playing}
+          onChangeTime={(ms) => {
+            setPlaying(false);
+            setCurrentMs(ms);
+          }}
+          onTogglePlay={() => setPlaying((p) => !p)}
+          bestWindows={bestWindows}
+          onJumpBestStargazing={handleJumpBestStargazing}
+          onJumpNextSunset={handleJumpNextSunset}
+        />
+      </div>
+
+      {/* Open Agentic Web Concierge Drawer (kept mounted state-wise; hidden in cinema) */}
       <AgentPanel
-        open={agentOpen}
+        open={agentOpen && !hudHidden}
         onClose={() => setAgentOpen(false)}
         manifest={manifest}
         network={network}
@@ -642,21 +1053,29 @@ export default function App() {
         onRunKeylessBrief={handleRunKeylessBrief}
       />
 
-      {/* Bottom 72-Hour Timeline & Quick Jump Bar */}
-      <TimelineBar
-        minMs={minMs}
-        maxMs={maxMs}
-        currentMs={currentMs}
-        playing={playing}
-        onChangeTime={(ms) => {
-          setPlaying(false);
-          setCurrentMs(ms);
-        }}
-        onTogglePlay={() => setPlaying((p) => !p)}
-        bestWindows={bestWindows}
-        onJumpBestStargazing={handleJumpBestStargazing}
-        onJumpNextSunset={handleJumpNextSunset}
-      />
+      <PeerConsentModal request={consentRequest} onDecide={decidePeerConsent} />
+
+      {/* Cinema mode: transient hint + an almost invisible exit affordance for touch devices */}
+      {cinema && (
+        <>
+          <div
+            className={`pointer-events-none fixed top-4 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-full obs-glass text-[11px] text-slate-200 transition-opacity duration-700 ${
+              cinemaHint ? 'opacity-100' : 'opacity-0'
+            }`}
+          >
+            Cinema mode · press <kbd className="font-mono-num">H</kbd> or{' '}
+            <kbd className="font-mono-num">Esc</kbd> to exit
+          </div>
+          <button
+            type="button"
+            onClick={() => toggleCinema(false)}
+            aria-label="Exit cinema mode"
+            className="fixed bottom-3 right-3 z-30 w-9 h-9 rounded-full flex items-center justify-center text-slate-300 opacity-0 hover:opacity-80 focus:opacity-80 active:opacity-80 transition-opacity bg-[#060912]/50"
+          >
+            <Clapperboard className="w-4 h-4" />
+          </button>
+        </>
+      )}
     </div>
   );
 }

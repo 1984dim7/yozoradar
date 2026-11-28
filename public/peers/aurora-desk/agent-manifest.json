@@ -1,0 +1,36 @@
+{
+  "brand": "Aurora & Space Weather Desk (Prestar demo peer)",
+  "networks": [
+    {
+      "name": "aurora_space_weather_desk",
+      "front_man": "aurora_forecaster",
+      "hocon": "./networks/aurora_desk.network.json",
+      "description": "Demo WWAW peer network: explains aurora visibility by geomagnetic latitude and Kp index, and gives practical space-weather viewing advice.",
+      "tags": ["agentified-website", "aurora", "space-weather", "peer-demo"],
+      "sample_queries": ["What Kp index do I need to see aurora from latitude 64 N?"]
+    }
+  ],
+  "allowed_peers": [],
+  "peer_policy": {
+    "mode": "consent",
+    "deny_origins": [],
+    "note": "Instruction-only peer: holds no user data and exposes no site actions."
+  },
+  "linking": {
+    "protocol": "nsdeploy-link/v1",
+    "exports": [
+      {
+        "network": "aurora_space_weather_desk",
+        "front_man": "aurora_forecaster",
+        "aliases": ["aurora_space_weather_desk", "aurora_forecaster"],
+        "url": "aurora_space_weather_desk"
+      }
+    ],
+    "imports": []
+  },
+  "deployment": {
+    "mode": "static",
+    "self_contained_runtime": true,
+    "direct_byok": true
+  }
+}

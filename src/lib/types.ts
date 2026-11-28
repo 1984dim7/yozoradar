@@ -48,6 +48,10 @@ export interface LightPollutionEstimate {
   azimuthGlow: Float32Array; // 72 bins (every 5 deg) 0..1 glow intensity
   nearestCity: string | null;
   nearestCityDistKm: number | null;
+  /** 'viirs-grid' = bundled NASA VIIRS Black Marble radiance grid; 'city-model' = fallback metro list */
+  source: 'viirs-grid' | 'city-model';
+  /** Artificial / natural zenith brightness ratio (grid model only) */
+  artificialRatio?: number;
 }
 
 export interface TerrainProfile {

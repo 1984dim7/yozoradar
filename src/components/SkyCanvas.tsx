@@ -10,6 +10,7 @@ import {
   raDecToEquatorialUnit
 } from '../lib/astronomy';
 import type { BuildingFootprint } from '../lib/buildings';
+import { CONSTELLATIONS, constellationCentroid } from '../lib/constellations';
 import type {
   CelestialSnapshot,
   HourlyWeather,
@@ -24,6 +25,12 @@ export interface CameraTarget {
   nonce: number;
 }
 
+export interface TargetMarker {
+  name: string;
+  azimuthDeg: number;
+  altitudeDeg: number;
+}
+
 interface SkyCanvasProps {
   lat: number;
   lon: number;
@@ -34,6 +41,12 @@ interface SkyCanvasProps {
   buildings: BuildingFootprint[];
   showBuildings: boolean;
   showLabels: boolean;
+  showConstellations: boolean;
+  /** Cinema / recording mode: hides every projected label and HUD readout */
+  cinema: boolean;
+  /** Slow continuous azimuth pan for timelapse recordings */
+  autoPan: boolean;
+  targetMarker: TargetMarker | null;
   viewMode: 'eye' | 'photo';
   cameraTarget: CameraTarget | null;
   onViewChange?: (view: { azimuthDeg: number; altitudeDeg: number; fovDeg: number }) => void;
@@ -42,7 +55,7 @@ interface SkyCanvasProps {
 interface ProjectedLabel {
   id: string;
   name: string;
-  kind: 'sun' | 'moon' | 'planet' | 'star' | 'galactic' | 'compass';
+  kind: 'sun' | 'moon' | 'planet' | 'star' | 'galactic' | 'compass' | 'constellation' | 'target';
   x: number;
   y: number;
   sub?: string;
@@ -272,6 +285,9 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
 
     // Apply Light Pollution Dome glow
     sky += lpColor * lpIntensity * lpHeight * (0.50 + 0.50 * (1.0 + uHumidity * 0.4));
+    // Zenith skyglow: suburban/urban skies (Bortle 6-9) are washed grey-orange overhead, not black
+    float zenithGlow = pow(bortleGlow, 1.6) * 0.15 * (1.0 - dayWeight) * (0.8 + 0.4 * uHumidity);
+    sky += mix(lpUpperHaze, lpHorizonTint, 0.35) * zenithGlow;
 
     // 6. Three-Layer Procedural Clouds (High Cirrus, Mid Altocumulus, Low Stratus)
     if (alt > 0.004) {
@@ -431,6 +447,118 @@ const STAR_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
+const CONSTELLATION_VERTEX_SHADER = /* glsl */ `
+  uniform float uOpacity;
+  varying float vAlpha;
+  void main() {
+    vec4 worldPos = modelMatrix * vec4(position, 1.0);
+    vec3 dir = normalize(worldPos.xyz);
+    vAlpha = uOpacity * smoothstep(-0.01, 0.07, dir.y);
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+  }
+`;
+
+const CONSTELLATION_FRAGMENT_SHADER = /* glsl */ `
+  uniform vec3 uColor;
+  varying float vAlpha;
+  void main() {
+    if (vAlpha < 0.01) discard;
+    gl_FragColor = vec4(uColor, vAlpha);
+  }
+`;
+
+const BUILDING_VERTEX_SHADER = /* glsl */ `
+  attribute vec2 aUv;
+  attribute float aRoof;
+  attribute float aSeed;
+  attribute float aHeight;
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+  varying vec2 vUv;
+  varying float vRoof;
+  varying float vSeed;
+  varying float vHeight;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vNormal = normalize(mat3(modelMatrix) * normal);
+    vUv = aUv;
+    vRoof = aRoof;
+    vSeed = aSeed;
+    vHeight = aHeight;
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const BUILDING_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  uniform vec3 uBaseColor;
+  uniform vec3 uFogColor;
+  uniform vec3 uRimColor;
+  uniform vec3 uSunDir;
+  uniform float uNight;
+  uniform float uBortle;
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+  varying vec2 vUv;
+  varying float vRoof;
+  varying float vSeed;
+  varying float vHeight;
+
+  float bhash(vec2 p) {
+    p = fract(p * vec2(233.34, 851.73));
+    p += dot(p, p + 23.45);
+    return fract(p.x * p.y);
+  }
+
+  void main() {
+    vec3 n = normalize(vNormal);
+    float dist = length(vWorldPos.xz);
+    // Soft sky-dome lighting: faces toward the sun's azimuth catch a little more light
+    vec2 sunH = normalize(uSunDir.xz + vec2(1e-4));
+    float facing = 0.78 + 0.22 * max(0.0, dot(normalize(n.xz + vec2(1e-4)), sunH)) * (1.0 - uNight);
+    vec3 col = uBaseColor * (vRoof > 0.5 ? 1.18 : facing);
+
+    if (vRoof < 0.5) {
+      // Procedural window grid (3.4 m floors, 2.8 m bays); lit fraction rises through twilight
+      vec2 cell = vec2(floor(vUv.x / 2.8), floor(vUv.y / 3.4));
+      vec2 f = vec2(fract(vUv.x / 2.8), fract(vUv.y / 3.4));
+      vec2 fw = fwidth(vUv / vec2(2.8, 3.4)) * 1.5;
+      float pane =
+        smoothstep(0.18 - fw.x, 0.18 + fw.x, f.x) * (1.0 - smoothstep(0.82 - fw.x, 0.82 + fw.x, f.x)) *
+        smoothstep(0.30 - fw.y, 0.30 + fw.y, f.y) * (1.0 - smoothstep(0.80 - fw.y, 0.80 + fw.y, f.y));
+      float belowRoof = step(vUv.y, vHeight - 1.0) * step(2.0, vUv.y);
+      pane *= belowRoof;
+      float rnd = bhash(cell + vec2(vSeed * 0.137, vSeed * 0.071));
+      float litFrac = uNight * (0.14 + 0.2 * clamp((uBortle - 2.0) / 6.0, 0.0, 1.0));
+      float lit = step(1.0 - litFrac, rnd) * pane;
+      vec3 warm = mix(vec3(1.0, 0.72, 0.44), vec3(0.78, 0.86, 1.0), step(0.8, bhash(cell * 1.7 + vSeed)));
+      float flicker = 0.45 + 0.55 * bhash(cell + 3.1);
+      // Interior gradient: lit rooms are brighter near the ceiling, like real lamps
+      float interior = 0.75 + 0.25 * f.y;
+      // Distance falloff keeps far windows as a soft sparkle instead of aliasing noise
+      float windowFade = 1.0 - smoothstep(180.0, 520.0, dist);
+      // Unlit glass faintly mirrors the sky so façades read as glass, not flat black blocks
+      col = mix(col, uFogColor * 0.9 + uRimColor * 0.25, pane * (1.0 - lit) * 0.55);
+      col += warm * lit * flicker * interior * uNight * (0.12 + 0.26 * windowFade);
+      col += warm * litFrac * 0.04 * (1.0 - windowFade) * uNight;
+
+      // Street-level ambient bounce (sodium/LED glow pooling at the base)
+      float bounce = exp(-vUv.y / 8.0) * uNight * (0.035 + 0.06 * clamp((uBortle - 3.0) / 6.0, 0.0, 1.0));
+      col += vec3(0.95, 0.58, 0.30) * bounce;
+
+      // Roof-edge rim catching the bright sky
+      float rim = smoothstep(vHeight - 0.8, vHeight - 0.05, vUv.y);
+      col += uRimColor * rim * 0.55;
+    }
+
+    // Aerial perspective: distant blocks melt into the horizon haze instead of flat black cut-outs
+    float fog = smoothstep(40.0, 600.0, dist);
+    col = mix(col, uFogColor, fog * 0.72);
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
 function bvToRgb(bv: number): [number, number, number] {
   if (bv < 0.0) return [0.72, 0.84, 1.0];
   if (bv < 0.4) return [0.92, 0.95, 1.0];
@@ -439,9 +567,8 @@ function bvToRgb(bv: number): [number, number, number] {
   return [1.0, 0.66, 0.48];
 }
 
-function buildStarfieldGeometry(): THREE.BufferGeometry {
-  const bgCount = 5600;
-  const galacticCount = 3100;
+function buildStarfieldGeometry(bgCount = 5600): THREE.BufferGeometry {
+  const galacticCount = Math.round(bgCount * 0.55);
   const total = BRIGHT_STARS.length + bgCount;
   const positions = new Float32Array(total * 3);
   const mags = new Float32Array(total);
@@ -517,6 +644,34 @@ function buildStarfieldGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
+function buildConstellationGeometry(): THREE.BufferGeometry {
+  const R = 668;
+  const positions: number[] = [];
+  for (const c of CONSTELLATIONS) {
+    for (const [a, b] of c.lines) {
+      const sa = c.stars[a];
+      const sb = c.stars[b];
+      if (!sa || !sb) continue;
+      const pa = raDecToEquatorialUnit(sa[0], sa[1]);
+      const pb = raDecToEquatorialUnit(sb[0], sb[1]);
+      positions.push(pa[0] * R, pa[1] * R, pa[2] * R, pb[0] * R, pb[1] * R, pb[2] * R);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  return geo;
+}
+
+const CONSTELLATION_CENTROIDS = CONSTELLATIONS.map((c) => ({ id: c.id, name: c.name, ...constellationCentroid(c) }));
+
+function detectLowPowerDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const cores = navigator.hardwareConcurrency ?? 8;
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
+  return coarse || cores <= 4 || mem <= 4;
+}
+
 function buildTerrainGeometry(terrain: TerrainProfile): THREE.BufferGeometry {
   const bins = terrain.horizonAnglesRad.length || 120;
   const radius = 600;
@@ -560,6 +715,10 @@ function buildBuildingsGeometry(buildings: BuildingFootprint[]): THREE.BufferGeo
   }
 
   const positions: number[] = [];
+  const uvs: number[] = [];
+  const roofs: number[] = [];
+  const seeds: number[] = [];
+  const heights: number[] = [];
   const baseY = -2.0;
 
   for (const b of buildings) {
@@ -567,24 +726,49 @@ function buildBuildingsGeometry(buildings: BuildingFootprint[]): THREE.BufferGeo
     const n = pts.length;
     if (n < 3) continue;
     const topY = baseY + b.heightM;
+    const h = b.heightM;
+    const seed = (b.id % 9973) + 0.5;
+    let perim = 0;
+
+    const push = (x: number, y: number, z: number, u: number, roof: number) => {
+      positions.push(x, y, z);
+      uvs.push(u, y - baseY);
+      roofs.push(roof);
+      seeds.push(seed);
+      heights.push(h);
+    };
 
     for (let i = 0; i < n; i++) {
       const [x1, z1] = pts[i];
       const [x2, z2] = pts[(i + 1) % n];
-      positions.push(x1, baseY, z1, x2, baseY, z2, x2, topY, z2);
-      positions.push(x1, baseY, z1, x2, topY, z2, x1, topY, z1);
+      const len = Math.hypot(x2 - x1, z2 - z1);
+      const u1 = perim;
+      const u2 = perim + len;
+      perim = u2;
+      push(x1, baseY, z1, u1, 0);
+      push(x2, baseY, z2, u2, 0);
+      push(x2, topY, z2, u2, 0);
+      push(x1, baseY, z1, u1, 0);
+      push(x2, topY, z2, u2, 0);
+      push(x1, topY, z1, u1, 0);
     }
 
     const [x0, z0] = pts[0];
     for (let i = 1; i < n - 1; i++) {
       const [xa, za] = pts[i];
       const [xb, zb] = pts[i + 1];
-      positions.push(x0, topY, z0, xa, topY, za, xb, topY, zb);
+      push(x0, topY, z0, 0, 1);
+      push(xa, topY, za, 0, 1);
+      push(xb, topY, zb, 0, 1);
     }
   }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('aUv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aRoof', new THREE.Float32BufferAttribute(roofs, 1));
+  geo.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 1));
+  geo.setAttribute('aHeight', new THREE.Float32BufferAttribute(heights, 1));
   geo.computeVertexNormals();
   return geo;
 }
@@ -598,6 +782,10 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   buildings,
   showBuildings,
   showLabels,
+  showConstellations,
+  cinema,
+  autoPan,
+  targetMarker,
   viewMode,
   cameraTarget,
   onViewChange
@@ -613,6 +801,10 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     lightPollution,
     terrain,
     showLabels,
+    showConstellations,
+    cinema,
+    autoPan,
+    targetMarker,
     viewMode,
     onViewChange
   });
@@ -623,6 +815,10 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     lightPollution,
     terrain,
     showLabels,
+    showConstellations,
+    cinema,
+    autoPan,
+    targetMarker,
     viewMode,
     onViewChange
   };
@@ -681,8 +877,13 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       1600
     );
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const lowPower = detectLowPowerDevice();
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, lowPower ? 1.5 : 2);
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !lowPower,
+      powerPreference: lowPower ? 'default' : 'high-performance'
+    });
+    renderer.setPixelRatio(pixelRatio);
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
 
@@ -714,12 +915,15 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       side: THREE.BackSide,
       depthWrite: false
     });
-    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(750, 64, 48), skyMat);
+    const skyDome = new THREE.Mesh(
+      lowPower ? new THREE.SphereGeometry(750, 48, 32) : new THREE.SphereGeometry(750, 64, 48),
+      skyMat
+    );
     scene.add(skyDome);
 
     // 2. Starfield
     const starUniforms = {
-      uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+      uPixelRatio: { value: pixelRatio },
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0, 0.2, -1) },
       uMoonDir: { value: new THREE.Vector3(0, 0.5, 1) },
@@ -739,9 +943,28 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       depthWrite: false,
       blending: THREE.AdditiveBlending
     });
-    const starGeo = buildStarfieldGeometry();
+    const starGeo = buildStarfieldGeometry(lowPower ? 3400 : 5600);
     const starPoints = new THREE.Points(starGeo, starMat);
-    scene.add(starPoints);
+
+    // Stars + constellation figures share ONE J2000 celestial group rotated by eqToHorMat4
+    const celestialGroup = new THREE.Group();
+    celestialGroup.add(starPoints);
+
+    const constellationMat = new THREE.ShaderMaterial({
+      vertexShader: CONSTELLATION_VERTEX_SHADER,
+      fragmentShader: CONSTELLATION_FRAGMENT_SHADER,
+      uniforms: {
+        uOpacity: { value: 0 },
+        uColor: { value: new THREE.Color(0.55, 0.78, 1.0) }
+      },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    });
+    const constellationGeo = buildConstellationGeometry();
+    const constellationLines = new THREE.LineSegments(constellationGeo, constellationMat);
+    celestialGroup.add(constellationLines);
+    scene.add(celestialGroup);
 
     // 3. Moon Sprite
     const moonMat = new THREE.ShaderMaterial({
@@ -790,9 +1013,19 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     terrainMeshRef.current = terrainMesh;
     scene.add(terrainMesh);
 
-    // 5. 3D Building & Structure Silhouettes
-    const buildingsMat = new THREE.MeshBasicMaterial({
-      color: 0x091020,
+    // 5. 3D Building & Structure Silhouettes (window glow, roof rim, aerial-perspective fog)
+    const buildingUniforms = {
+      uBaseColor: { value: new THREE.Color(0x091020) },
+      uFogColor: { value: new THREE.Color(0.02, 0.03, 0.06) },
+      uRimColor: { value: new THREE.Color(0.05, 0.07, 0.12) },
+      uSunDir: { value: new THREE.Vector3(0, 0.2, -1) },
+      uNight: { value: 0 },
+      uBortle: { value: 4 }
+    };
+    const buildingsMat = new THREE.ShaderMaterial({
+      vertexShader: BUILDING_VERTEX_SHADER,
+      fragmentShader: BUILDING_FRAGMENT_SHADER,
+      uniforms: buildingUniforms,
       side: THREE.DoubleSide
     });
     const buildingsMesh = new THREE.Mesh(buildBuildingsGeometry(buildings), buildingsMat);
@@ -802,14 +1035,36 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
 
     // Pointer / wheel handlers
     const dom = renderer.domElement;
+    dom.style.touchAction = 'none';
+    const activePointers = new Map<number, { x: number; y: number }>();
+    let pinchStartDist = 0;
+    let pinchStartFov = 68;
+    const pinchDistance = () => {
+      const pts = [...activePointers.values()];
+      return pts.length >= 2 ? Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) : 0;
+    };
     const onPointerDown = (e: PointerEvent) => {
-      camStateRef.current.dragging = true;
-      camStateRef.current.lastX = e.clientX;
-      camStateRef.current.lastY = e.clientY;
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const st = camStateRef.current;
+      if (activePointers.size === 2) {
+        st.dragging = false;
+        pinchStartDist = pinchDistance();
+        pinchStartFov = st.targetFovDeg;
+      } else {
+        st.dragging = true;
+        st.lastX = e.clientX;
+        st.lastY = e.clientY;
+      }
       dom.setPointerCapture(e.pointerId);
     };
     const onPointerMove = (e: PointerEvent) => {
       const st = camStateRef.current;
+      if (activePointers.has(e.pointerId)) activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size >= 2 && pinchStartDist > 0) {
+        const ratio = pinchStartDist / Math.max(1, pinchDistance());
+        st.targetFovDeg = Math.max(35, Math.min(102, pinchStartFov * ratio));
+        return;
+      }
       if (!st.dragging) return;
       const dx = e.clientX - st.lastX;
       const dy = e.clientY - st.lastY;
@@ -820,6 +1075,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       st.targetAltDeg = Math.max(-6, Math.min(86, st.targetAltDeg + dy * sensitivity));
     };
     const onPointerUp = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId);
+      if (activePointers.size < 2) pinchStartDist = 0;
       camStateRef.current.dragging = false;
       try {
         dom.releasePointerCapture(e.pointerId);
@@ -850,6 +1107,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     let rafId = 0;
     let frameCount = 0;
     const startMs = performance.now();
+    let lastFrameMs = startMs;
     const eqToHorMat4 = new THREE.Matrix4();
     const eqToHorMat3 = new THREE.Matrix3();
 
@@ -864,17 +1122,28 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
 
     const tick = () => {
       rafId = requestAnimationFrame(tick);
-      const elapsed = (performance.now() - startMs) * 0.001;
+      const nowMs = performance.now();
+      const elapsed = (nowMs - startMs) * 0.001;
+      const dt = Math.min(0.1, (nowMs - lastFrameMs) * 0.001);
+      lastFrameMs = nowMs;
       const {
         lat: curLat,
         weather: curW,
         celestial: curCel,
         lightPollution: curLP,
         showLabels: curShowLabels,
+        showConstellations: curShowConst,
+        cinema: curCinema,
+        autoPan: curAutoPan,
+        targetMarker: curTarget,
         viewMode: curViewMode
       } = propsRef.current;
 
       const st = camStateRef.current;
+      if (curAutoPan && !st.dragging) {
+        // ~4 deg/s: a full 360 deg pan in 90 s — smooth for 60 fps screen recordings
+        st.targetAzDeg += dt * 4;
+      }
       const dAz = ((st.targetAzDeg - st.azDeg + 540) % 360) - 180;
       st.azDeg = ((st.azDeg + dAz * 0.16) % 360 + 360) % 360;
       st.altDeg += (st.targetAltDeg - st.altDeg) * 0.16;
@@ -900,7 +1169,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         new THREE.Vector3(...basis.eY),
         new THREE.Vector3(...basis.eZ)
       );
-      starPoints.setRotationFromMatrix(eqToHorMat4);
+      celestialGroup.setRotationFromMatrix(eqToHorMat4);
 
       // Exact inverse (transpose of orthogonal 3x3) transforms world ray -> J2000 Equatorial for Milky Way
       eqToHorMat3.setFromMatrix4(eqToHorMat4).transpose();
@@ -949,11 +1218,33 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         0.02 + ambientTint * 0.04,
         0.038 + ambientTint * 0.055
       );
-      buildingsMat.color.setRGB(
-        0.022 + ambientTint * 0.05,
-        0.03 + ambientTint * 0.055,
-        0.058 + ambientTint * 0.075
+      buildingUniforms.uBaseColor.value.setRGB(
+        0.02 + ambientTint * 0.05,
+        0.026 + ambientTint * 0.055,
+        0.048 + ambientTint * 0.075
       );
+      const nightness = THREE.MathUtils.clamp((2 - curCel.sun.altitudeDeg) / 10, 0, 1);
+      const lpTint = Math.min(1, (curLP.bortle - 1) / 8);
+      const dayFog = THREE.MathUtils.clamp((curCel.sun.altitudeDeg + 2) / 14, 0, 1);
+      const twilightFog = Math.exp(-Math.pow((curCel.sun.altitudeDeg + 3) / 6, 2));
+      buildingUniforms.uFogColor.value.setRGB(
+        0.02 + lpTint * 0.07 * nightness + twilightFog * 0.16 + dayFog * 0.36,
+        0.03 + lpTint * 0.045 * nightness + twilightFog * 0.1 + dayFog * 0.5,
+        0.06 + lpTint * 0.03 * nightness + twilightFog * 0.18 + dayFog * 0.66
+      );
+      buildingUniforms.uRimColor.value.setRGB(
+        0.04 + twilightFog * 0.22 + dayFog * 0.12,
+        0.06 + twilightFog * 0.12 + dayFog * 0.14,
+        0.11 + twilightFog * 0.1 + dayFog * 0.16
+      );
+      buildingUniforms.uSunDir.value.set(sx, sy, sz);
+      buildingUniforms.uNight.value = nightness;
+      buildingUniforms.uBortle.value = curLP.bortle;
+
+      // Constellation figures fade in with astronomical darkness (brighter in Photo mode)
+      const constDark = THREE.MathUtils.clamp((-curCel.sun.altitudeDeg - 3) / 9, 0, 1);
+      constellationLines.visible = curShowConst;
+      constellationMat.uniforms.uOpacity.value = constDark * (curViewMode === 'photo' ? 0.42 : 0.3);
 
       renderer.render(scene, camera);
 
@@ -974,6 +1265,10 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         });
 
         const nextLabels: ProjectedLabel[] = [];
+        if (curCinema) {
+          setLabels(nextLabels);
+          return;
+        }
         const compassPoints = [
           { name: 'N', az: 0 },
           { name: 'NE', az: 45 },
@@ -991,6 +1286,37 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         }
 
         const sunDark = THREE.MathUtils.smoothstep(-curCel.sun.altitudeDeg, 3.0, 15.5);
+
+        if (curShowConst && sunDark > 0.3) {
+          for (const cc of CONSTELLATION_CENTROIDS) {
+            const hor = equToHorizontal(cc.raHours, cc.decDeg, curLat, curCel.lstDeg);
+            if (hor.altitudeDeg < 4) continue;
+            const sc = projectToScreen(
+              new THREE.Vector3(...azAltToVec3(hor.azimuthDeg, hor.altitudeDeg)).multiplyScalar(300),
+              w,
+              h
+            );
+            if (sc) nextLabels.push({ id: `con-${cc.id}`, name: cc.name, kind: 'constellation', x: sc.x, y: sc.y });
+          }
+        }
+
+        if (curTarget && curTarget.altitudeDeg > -8) {
+          const sc = projectToScreen(
+            new THREE.Vector3(...azAltToVec3(curTarget.azimuthDeg, curTarget.altitudeDeg)).multiplyScalar(300),
+            w,
+            h
+          );
+          if (sc) {
+            nextLabels.push({
+              id: 'target',
+              name: curTarget.name,
+              kind: 'target',
+              sub: `${Math.round(curTarget.altitudeDeg)}°`,
+              x: sc.x,
+              y: sc.y
+            });
+          }
+        }
 
         if (curShowLabels) {
           if (curCel.sun.altitudeDeg > -6) {
@@ -1058,6 +1384,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       skyMat.dispose();
       starMat.dispose();
       starGeo.dispose();
+      constellationMat.dispose();
+      constellationGeo.dispose();
       moonMat.dispose();
       terrainMat.dispose();
       buildingsMat.dispose();
@@ -1091,6 +1419,34 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
             );
           }
 
+          if (lbl.kind === 'constellation') {
+            return (
+              <div
+                key={lbl.id}
+                style={{ transform: `translate(${lbl.x}px, ${lbl.y}px) translate(-50%, -50%)` }}
+                className="absolute top-0 left-0 text-[10px] italic tracking-wide text-sky-200/55 whitespace-nowrap"
+              >
+                {lbl.name}
+              </div>
+            );
+          }
+
+          if (lbl.kind === 'target') {
+            return (
+              <div
+                key={lbl.id}
+                style={{ transform: `translate(${lbl.x}px, ${lbl.y}px) translate(-50%, -50%)` }}
+                className="absolute top-0 left-0 flex flex-col items-center"
+              >
+                <div className="w-11 h-11 rounded-full border border-cyan-300/80 shadow-[0_0_14px_rgba(103,232,249,0.45)] obs-reticle" />
+                <div className="mt-1 px-1.5 py-0.5 rounded-full bg-[#060912]/75 border border-cyan-300/45 text-[10px] font-medium text-cyan-100 whitespace-nowrap">
+                  {lbl.name}
+                  {lbl.sub && <span className="ml-1 font-mono-num opacity-75">{lbl.sub}</span>}
+                </div>
+              </div>
+            );
+          }
+
           const colorClass =
             lbl.kind === 'sun'
               ? 'text-amber-300 border-amber-400/40'
@@ -1114,7 +1470,11 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           );
         })}
 
-        <div className="absolute bottom-[118px] left-1/2 -translate-x-1/2 flex items-center gap-3 px-3 py-1 rounded-full obs-glass text-[11px] font-mono-num text-slate-300/85">
+        <div
+          className={`absolute bottom-[var(--hud-bottom,118px)] left-1/2 -translate-x-1/2 hidden md:flex items-center gap-3 px-3 py-1 rounded-full obs-glass text-[11px] font-mono-num text-slate-300/85 transition-opacity duration-500 ${
+            cinema ? 'opacity-0' : 'opacity-100'
+          }`}
+        >
           <span>AZ {hudView.azimuthDeg}°</span>
           <span className="text-slate-600">•</span>
           <span>ALT {hudView.altitudeDeg}°</span>

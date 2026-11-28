@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Clock, Pause, Play, Sparkles, Sunset } from 'lucide-react';
 import type { BestWindowSummary } from '../lib/types';
 
@@ -32,11 +32,30 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
   onJumpBestStargazing,
   onJumpNextSunset
 }) => {
+  const barRef = useRef<HTMLDivElement | null>(null);
+
+  // Publish the bar height so the HUD readout and mobile telemetry strip stack cleanly above it
+  useEffect(() => {
+    const el = barRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const root = document.documentElement;
+    const ro = new ResizeObserver(() => {
+      const h = Math.round(el.getBoundingClientRect().height);
+      root.style.setProperty('--timeline-h', `${h + 16}px`);
+      root.style.setProperty('--hud-bottom', `${h + 30}px`);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const { dateLabel, timeLabel } = formatLocalTime(currentMs);
   const hoursOffset = Math.round(((currentMs - minMs) / 3600_000) * 10) / 10;
 
   return (
-    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(780px,calc(100vw-2rem))] rounded-2xl obs-glass px-4 py-3 space-y-2">
+    <div
+      ref={barRef}
+      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(780px,calc(100vw-1.5rem))] rounded-2xl obs-glass px-3 sm:px-4 py-2.5 sm:py-3 space-y-2"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
           <button
@@ -67,7 +86,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
           >
             <Sunset className="w-3.5 h-3.5" />
             <span>
-              Best Sunset{' '}
+              <span className="hidden sm:inline">Best </span>Sunset{' '}
               {bestWindows.bestSunsetHour ? `(${bestWindows.bestSunsetScore})` : ''}
             </span>
           </button>
@@ -78,7 +97,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>
-              Best Stars{' '}
+              <span className="hidden sm:inline">Best </span>Stars{' '}
               {bestWindows.bestStargazingHour ? `(${bestWindows.bestStargazingScore})` : ''}
             </span>
           </button>

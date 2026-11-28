@@ -1,6 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import maplibregl from 'maplibre-gl';
-import { Compass, Crosshair, MapPin, Radar, Search, X } from 'lucide-react';
+import type { Map as MapLibreMap, Marker as MapLibreMarker } from 'maplibre-gl';
+import { CloudSun, Compass, Crosshair, ExternalLink, MapPin, Radar, Search, X } from 'lucide-react';
+import {
+  GEO_SATELLITES,
+  coveringSatellite,
+  fetchGibsLatestTime,
+  fetchLatestRadarFrame,
+  gibsTileUrl,
+  liveSkyLinks,
+  type MapOverlay
+} from '../lib/liveClouds';
 import { scanNearbyClearSkies, type NearbySpotResult } from '../lib/nearbySpots';
 import { PRESET_LOCATIONS } from '../lib/presets';
 import type { LightPollutionEstimate, ObserverLocation } from '../lib/types';
@@ -14,6 +23,15 @@ interface LocationDrawerProps {
   bortleOverride: number | undefined;
   onSelectLocation: (loc: ObserverLocation) => void;
   onChangeBortleOverride: (bortle: number | undefined) => void;
+  overlay: MapOverlay;
+  onChangeOverlay: (overlay: MapOverlay) => void;
+}
+
+const OVERLAY_LAYER_IDS = ['ov-ir-goes-west', 'ov-ir-goes-east', 'ov-ir-himawari', 'ov-radar'];
+
+function formatUtcShort(ms: number): string {
+  const d = new Date(ms);
+  return `${d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })}`;
 }
 
 export const LocationDrawer: React.FC<LocationDrawerProps> = ({
@@ -24,17 +42,23 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
   lightPollution,
   bortleOverride,
   onSelectLocation,
-  onChangeBortleOverride
+  onChangeBortleOverride,
+  overlay,
+  onChangeOverlay
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<maplibregl.Map | null>(null);
-  const markerRef = useRef<maplibregl.Marker | null>(null);
+  const mapRef = useRef<MapLibreMap | null>(null);
+  const markerRef = useRef<MapLibreMarker | null>(null);
+  const [mapLoadError, setMapLoadError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [scanningNearby, setScanningNearby] = useState(false);
   const [nearbyError, setNearbyError] = useState<string | null>(null);
   const [nearbySpots, setNearbySpots] = useState<NearbySpotResult[]>([]);
+  const [mapReady, setMapReady] = useState(false);
+  const [overlayInfo, setOverlayInfo] = useState<string | null>(null);
+  const coverSat = coveringSatellite(location.lat, location.lon);
 
   useEffect(() => {
     setNearbySpots([]);
@@ -48,37 +72,124 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
       return;
     }
 
-    const map = new maplibregl.Map({
-      container: mapContainerRef.current,
-      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
-      center: [location.lon, location.lat],
-      zoom: 6,
-      attributionControl: { compact: true }
-    });
+    // maplibre-gl (~1 MB) is code-split and only fetched the first time the drawer opens
+    let disposed = false;
+    let map: MapLibreMap | null = null;
+    const container = mapContainerRef.current;
+    import('maplibre-gl')
+      .then(({ default: maplibregl }) => {
+        if (disposed) return;
+        map = new maplibregl.Map({
+          container,
+          style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+          center: [location.lon, location.lat],
+          zoom: 6,
+          attributionControl: { compact: true }
+        });
 
-    const marker = new maplibregl.Marker({ color: '#67e8f9' })
-      .setLngLat([location.lon, location.lat])
-      .addTo(map);
+        const marker = new maplibregl.Marker({ color: '#67e8f9' })
+          .setLngLat([location.lon, location.lat])
+          .addTo(map);
 
-    map.on('click', (e) => {
-      const { lng, lat } = e.lngLat;
-      onSelectLocation({
-        name: `Custom Point (${lat.toFixed(2)}°, ${lng.toFixed(2)}°)`,
-        region: 'Interactive Map Pick',
-        lat: Number(lat.toFixed(4)),
-        lon: Number(lng.toFixed(4))
-      });
-    });
+        map.on('click', (e) => {
+          const { lng, lat } = e.lngLat;
+          onSelectLocation({
+            name: `Custom Point (${lat.toFixed(2)}°, ${lng.toFixed(2)}°)`,
+            region: 'Interactive Map Pick',
+            lat: Number(lat.toFixed(4)),
+            lon: Number(lng.toFixed(4))
+          });
+        });
 
-    mapRef.current = map;
-    markerRef.current = marker;
+        map.on('load', () => setMapReady(true));
+
+        mapRef.current = map;
+        markerRef.current = marker;
+      })
+      .catch(() => setMapLoadError('Map failed to load — search or presets still work.'));
 
     return () => {
-      map.remove();
+      disposed = true;
+      map?.remove();
       mapRef.current = null;
       markerRef.current = null;
+      setMapReady(false);
     };
   }, [open]);
+
+  // Live satellite IR / radar overlays for cross-checking simulated clouds against reality
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!open || !map || !mapReady) return;
+    let cancelled = false;
+
+    for (const id of OVERLAY_LAYER_IDS) {
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    setOverlayInfo(null);
+
+    if (overlay === 'ir') {
+      for (const sat of GEO_SATELLITES) {
+        const id = `ov-ir-${sat.id}`;
+        map.addSource(id, {
+          type: 'raster',
+          tiles: [gibsTileUrl(sat.layer)],
+          tileSize: 256,
+          maxzoom: 6,
+          attribution: 'IR: NASA GIBS / NOAA / JMA'
+        });
+        map.addLayer({
+          id,
+          type: 'raster',
+          source: id,
+          paint: { 'raster-opacity': 0.62, 'raster-fade-duration': 200 }
+        });
+      }
+      const sat = coveringSatellite(location.lat, location.lon);
+      if (sat) {
+        setOverlayInfo(`${sat.label} clean-IR · loading frame time…`);
+        fetchGibsLatestTime(sat.layer).then((t) => {
+          if (cancelled) return;
+          setOverlayInfo(
+            t
+              ? `${sat.label} clean-IR · frame ${formatUtcShort(Date.parse(t))}`
+              : `${sat.label} clean-IR · latest frame`
+          );
+        });
+      } else {
+        setOverlayInfo(
+          'No GIBS geostationary IR over this longitude (Europe/Africa/India) — use radar or the links below.'
+        );
+      }
+    } else if (overlay === 'radar') {
+      setOverlayInfo('Loading latest RainViewer radar frame…');
+      fetchLatestRadarFrame().then((frame) => {
+        if (cancelled || !mapRef.current) return;
+        if (!frame) {
+          setOverlayInfo('Radar unavailable right now.');
+          return;
+        }
+        map.addSource('ov-radar', {
+          type: 'raster',
+          tiles: [frame.tileUrl],
+          tileSize: 256,
+          maxzoom: 7,
+          attribution: 'Radar: RainViewer'
+        });
+        map.addLayer({
+          id: 'ov-radar',
+          type: 'raster',
+          source: 'ov-radar',
+          paint: { 'raster-opacity': 0.75 }
+        });
+        setOverlayInfo(`Precipitation radar · frame ${formatUtcShort(frame.timeMs)}`);
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [overlay, open, mapReady, location.lat, location.lon]);
 
   useEffect(() => {
     if (!mapRef.current || !markerRef.current) return;
@@ -207,8 +318,61 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
         {/* MapLibre GL JS Map */}
         <div className="relative h-44 rounded-xl overflow-hidden border border-slate-400/20">
           <div ref={mapContainerRef} className="w-full h-full" />
+          {!mapReady && (
+            <div className="absolute inset-0 flex items-center justify-center text-[10px] text-slate-400 bg-[#060912]/60">
+              {mapLoadError ?? 'Loading map…'}
+            </div>
+          )}
           <div className="pointer-events-none absolute bottom-1.5 left-2 px-2 py-0.5 rounded bg-[#060912]/80 text-[10px] font-mono-num text-slate-300 border border-slate-400/15">
             Click anywhere on Earth to inspect sky
+          </div>
+        </div>
+
+        {/* Live reality check: satellite IR clouds, radar, webcams */}
+        <div className="p-2.5 rounded-xl bg-[#060912]/65 border border-slate-400/15 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-slate-200 flex items-center gap-1.5">
+              <CloudSun className="w-3.5 h-3.5 text-sky-300" />
+              Live Cloud Check
+            </span>
+            <div
+              className="flex rounded-lg border border-slate-400/20 overflow-hidden text-[10px]"
+              role="group"
+              aria-label="Map overlay"
+            >
+              {(['none', 'ir', 'radar'] as MapOverlay[]).map((o) => (
+                <button
+                  key={o}
+                  type="button"
+                  aria-pressed={overlay === o}
+                  onClick={() => onChangeOverlay(o)}
+                  className={`px-2 py-1 transition ${
+                    overlay === o ? 'bg-sky-400/20 text-sky-100' : 'text-slate-400 hover:bg-white/5'
+                  }`}
+                >
+                  {o === 'none' ? 'Off' : o === 'ir' ? 'Sat IR' : 'Radar'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="text-[10px] text-slate-400 leading-snug">
+            {overlayInfo ??
+              (coverSat
+                ? `Compare the simulated sky with live ${coverSat.label} infrared clouds (bright = cold high cloud).`
+                : 'Compare the simulated sky with live radar and public webcams.')}
+          </p>
+          <div className="flex flex-wrap gap-x-3 gap-y-1">
+            {liveSkyLinks(location.lat, location.lon).map((l) => (
+              <a
+                key={l.url}
+                href={l.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[10px] text-cyan-300 hover:underline inline-flex items-center gap-0.5"
+              >
+                {l.label} <ExternalLink className="w-2.5 h-2.5" />
+              </a>
+            ))}
           </div>
         </div>
 
@@ -243,9 +407,14 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
           />
           <div className="flex justify-between text-[10px] text-slate-400">
             <span>1 · Pristine Dark</span>
-            <span>{lightPollution.zenithMpsas.toFixed(1)} mag/arcsec²</span>
+            <span>{lightPollution.zenithMpsas.toFixed(2)} mag/arcsec²</span>
             <span>9 · Inner City</span>
           </div>
+          <p className="text-[10px] text-slate-500">
+            {lightPollution.source === 'viirs-grid'
+              ? 'Source: NASA VIIRS Black Marble 2016 radiance grid (0.1°)'
+              : 'Source: metro city model (VIIRS grid loading…)'}
+          </p>
           {lightPollution.domes.length > 0 && (
             <p className="text-[10px] text-slate-400 pt-0.5">
               Horizon skyglow:{' '}
@@ -323,8 +492,7 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
           <div className="grid grid-cols-1 gap-1.5">
             {PRESET_LOCATIONS.map((preset) => {
               const active =
-                Math.abs(preset.lat - location.lat) < 0.01 &&
-                Math.abs(preset.lon - location.lon) < 0.01;
+                Math.abs(preset.lat - location.lat) < 0.01 && Math.abs(preset.lon - location.lon) < 0.01;
               return (
                 <button
                   key={preset.id}

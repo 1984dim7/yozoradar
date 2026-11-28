@@ -27,7 +27,12 @@ export interface AgentManifest {
   };
   peer_policy?: {
     mode: string;
+    deny_origins?: string[];
     note?: string;
+  };
+  linking?: {
+    imports?: PeerLink[];
+    [key: string]: unknown;
   };
   deployment?: Record<string, unknown>;
   actions?: {
@@ -35,6 +40,31 @@ export interface AgentManifest {
     agentTools: string[];
   };
 }
+
+/** Cross-site peer network declared in links.json / manifest.linking.imports (WWAW MVP 0.3 §3.2). */
+export interface PeerLink {
+  alias: string;
+  /** Peer agent-manifest.json URL — absolute (cross-origin, HTTPS) or relative to this site */
+  url: string;
+  network?: string;
+  front_man?: string;
+  description?: string;
+}
+
+export interface LinksFile {
+  version: number;
+  networks: Record<string, { peers?: PeerLink[] }>;
+}
+
+export interface PeerConsentRequest {
+  alias: string;
+  origin: string;
+  manifestUrl: string;
+  description?: string;
+  request: string;
+}
+
+export type PeerConsentFn = (req: PeerConsentRequest) => Promise<boolean>;
 
 export interface ByokProfile {
   providerId: string;
@@ -53,11 +83,33 @@ export interface AgentTraceStep {
 
 export interface SiteActionHandlers {
   get_sky_report: () => Promise<Record<string, unknown>>;
-  set_location: (args: { lat: number; lon: number; name?: string; region?: string }) => Promise<Record<string, unknown>>;
+  set_location: (args: {
+    lat: number;
+    lon: number;
+    name?: string;
+    region?: string;
+  }) => Promise<Record<string, unknown>>;
   set_time: (args: { isoTime?: string; offsetHours?: number }) => Promise<Record<string, unknown>>;
-  set_camera_view: (args: { azimuthDeg: number; altitudeDeg: number; fovDeg?: number }) => Promise<Record<string, unknown>>;
+  set_camera_view: (args: {
+    azimuthDeg: number;
+    altitudeDeg: number;
+    fovDeg?: number;
+  }) => Promise<Record<string, unknown>>;
   find_best_window: (args: { mode?: 'stargazing' | 'sunset' | 'both' }) => Promise<Record<string, unknown>>;
   scan_nearby_clear_skies: () => Promise<Record<string, unknown>>;
+  aim_at_target: (args: {
+    target: string;
+    when?: 'auto' | 'now' | 'next_rise' | 'next_dark';
+  }) => Promise<Record<string, unknown>>;
+  set_display_options: (args: {
+    constellations?: boolean;
+    labels?: boolean;
+    buildings?: boolean;
+    viewMode?: 'eye' | 'photo';
+    cinema?: boolean;
+    autoPan?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  get_live_cloud_crosscheck: () => Promise<Record<string, unknown>>;
 }
 
 export const BYOK_PROVIDERS = [
@@ -128,7 +180,7 @@ export function clearByokProfile(): void {
   localStorage.removeItem(STORAGE_KEY);
 }
 
-const SITE_TOOL_SCHEMAS: Record<
+export const SITE_TOOL_SCHEMAS: Record<
   keyof SiteActionHandlers,
   { description: string; parameters: Record<string, unknown> }
 > = {
@@ -193,12 +245,66 @@ const SITE_TOOL_SCHEMAS: Record<
     description:
       'Scans 12 surrounding directions (55km and 110km) around the active location in a single batch weather + light-pollution query to recommend the clearest dark-sky destinations tonight.',
     parameters: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  aim_at_target: {
+    description:
+      'Finds a celestial target by name (e.g. "Orion", "Saturn", "Milky Way Core", "Moon", "Vega", "Pleiades", "sunset", "sunrise", Japanese names also work), then aims the 3D sky at it. when="now" aims immediately; "next_rise" jumps the clock to the next time it clears the real terrain + building skyline; "next_dark" additionally requires astronomical darkness; "auto" (default) picks the sensible option. Sunset/sunrise are computed against the local mountain skyline. Returns the time, azimuth, altitude and skyline angle.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description:
+            'Target name: constellation, planet, bright star, Moon, Sun, Milky Way Core, sunset or sunrise'
+        },
+        when: {
+          type: 'string',
+          enum: ['auto', 'now', 'next_rise', 'next_dark'],
+          description: 'When to view the target'
+        }
+      },
+      required: ['target']
+    }
+  },
+  set_display_options: {
+    description:
+      'Toggles 3D sky display layers: constellation stick figures, labels, 3D buildings, Eye vs Photo (long-exposure) mode, Cinema mode (hides all HUD for clean recording) and slow auto-pan.',
+    parameters: {
+      type: 'object',
+      properties: {
+        constellations: { type: 'boolean' },
+        labels: { type: 'boolean' },
+        buildings: { type: 'boolean' },
+        viewMode: { type: 'string', enum: ['eye', 'photo'] },
+        cinema: { type: 'boolean' },
+        autoPan: { type: 'boolean' }
+      },
+      additionalProperties: false
+    }
+  },
+  get_live_cloud_crosscheck: {
+    description:
+      'Returns which live geostationary satellite infrared layer (NASA GIBS GOES-East / GOES-West / Himawari) covers the active location, the latest radar frame time, and public webcam / satellite viewer links, and opens the map drawer with the live IR cloud overlay so the user can compare real clouds with the simulated sky.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false }
   }
 };
+
+/** Origins the user approved for peer contact in this browser session. */
+const consentedPeerOrigins = new Set<string>();
+
+function resolvePeerUrl(url: string): URL {
+  const base = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
+  return new URL(url, base);
+}
+
+export function peerToolName(alias: string): string {
+  return `peer__${alias.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+}
 
 export async function loadAgentArtifacts(): Promise<{
   manifest: AgentManifest;
   network: AgentNetworkSpec;
+  peers: PeerLink[];
 }> {
   const manifestRes = await fetch('./agent-manifest.json');
   if (!manifestRes.ok) throw new Error('Failed to load agent-manifest.json');
@@ -217,7 +323,20 @@ export async function loadAgentArtifacts(): Promise<{
     throw new Error(`Invalid network: front_man "${primaryNet.front_man}" not found`);
   }
 
-  return { manifest, network };
+  // Optional cross-site peers (links.json is authoritative; manifest.linking.imports is the fallback)
+  let peers: PeerLink[] = [];
+  try {
+    const linksRes = await fetch('./links.json');
+    if (linksRes.ok) {
+      const links = (await linksRes.json()) as LinksFile;
+      peers = links.networks?.[primaryNet.name]?.peers ?? [];
+    }
+  } catch {
+    // links.json optional
+  }
+  if (peers.length === 0) peers = manifest.linking?.imports ?? [];
+
+  return { manifest, network, peers };
 }
 
 interface ChatMessage {
@@ -231,15 +350,145 @@ interface ChatMessage {
   }>;
 }
 
+export interface RuntimeOptions {
+  peers?: PeerLink[];
+  requestPeerConsent?: PeerConsentFn;
+  denyOrigins?: string[];
+}
+
 export class BrowserAgentRuntime {
   private network: AgentNetworkSpec;
   private frontAgentName: string;
   private actions: SiteActionHandlers;
+  private peers: PeerLink[];
+  private requestPeerConsent?: PeerConsentFn;
+  private denyOrigins: string[];
 
-  constructor(network: AgentNetworkSpec, frontAgentName: string, actions: SiteActionHandlers) {
+  constructor(
+    network: AgentNetworkSpec,
+    frontAgentName: string,
+    actions: SiteActionHandlers,
+    options: RuntimeOptions = {}
+  ) {
     this.network = network;
     this.frontAgentName = frontAgentName;
     this.actions = actions;
+    this.peers = options.peers ?? [];
+    this.requestPeerConsent = options.requestPeerConsent;
+    this.denyOrigins = options.denyOrigins ?? [];
+  }
+
+  private findPeer(ref: string): PeerLink | undefined {
+    return this.peers.find((p) => p.alias === ref || peerToolName(p.alias) === ref);
+  }
+
+  /**
+   * WWAW MVP 0.3 §3.2 cross-origin peer call: explicit per-origin user consent, CORS fetch of the
+   * peer manifest + network, then the peer's front agent runs SANDBOXED (its instructions only, no
+   * access to this site's actions or the user's location unless the concierge includes it in the request).
+   */
+  private async callPeer(
+    peer: PeerLink,
+    request: string,
+    profile: ByokProfile,
+    onTrace: (step: AgentTraceStep) => void,
+    callerAgent: string
+  ): Promise<Record<string, unknown>> {
+    let manifestUrl: URL;
+    try {
+      manifestUrl = resolvePeerUrl(peer.url);
+    } catch {
+      return { error: `Invalid peer URL for ${peer.alias}` };
+    }
+    const isLocal = typeof location !== 'undefined' && manifestUrl.origin === location.origin;
+    const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(manifestUrl.hostname);
+    if (!isLocal && manifestUrl.protocol !== 'https:' && !isLoopback) {
+      return { error: 'Peer rejected: cross-origin peers must use HTTPS.' };
+    }
+    if (this.denyOrigins.includes(manifestUrl.origin)) {
+      return { error: `Peer origin ${manifestUrl.origin} is on the deny list.` };
+    }
+
+    if (!consentedPeerOrigins.has(manifestUrl.origin)) {
+      onTrace({
+        id: `${Date.now()}-${Math.random()}`,
+        agent: callerAgent,
+        kind: 'agent',
+        label: `Consent requested: ${peer.alias}`,
+        detail: manifestUrl.origin
+      });
+      const allowed = this.requestPeerConsent
+        ? await this.requestPeerConsent({
+            alias: peer.alias,
+            origin: manifestUrl.origin,
+            manifestUrl: manifestUrl.href,
+            description: peer.description,
+            request
+          })
+        : false;
+      if (!allowed) {
+        onTrace({
+          id: `${Date.now()}-${Math.random()}`,
+          agent: callerAgent,
+          kind: 'error',
+          label: `Peer declined: ${peer.alias}`
+        });
+        return { error: 'The user declined contact with this peer network. Answer without it.' };
+      }
+      consentedPeerOrigins.add(manifestUrl.origin);
+    }
+
+    try {
+      const mRes = await fetch(manifestUrl.href, { mode: 'cors', credentials: 'omit' });
+      if (!mRes.ok) throw new Error(`manifest HTTP ${mRes.status}`);
+      const peerManifest = (await mRes.json()) as AgentManifest;
+      const netEntry = peerManifest.networks.find((n) => n.name === peer.network) ?? peerManifest.networks[0];
+      if (!netEntry?.hocon) throw new Error('peer manifest has no network');
+      const netUrl = new URL(netEntry.hocon, manifestUrl);
+      if (netUrl.origin !== manifestUrl.origin)
+        throw new Error('peer network must be served from the peer origin');
+      const nRes = await fetch(netUrl.href, { mode: 'cors', credentials: 'omit' });
+      if (!nRes.ok) throw new Error(`network HTTP ${nRes.status}`);
+      const peerNet = (await nRes.json()) as AgentNetworkSpec;
+      const frontName = peer.front_man ?? netEntry.front_man;
+      const front = peerNet.tools.find((t) => t.name === frontName);
+      if (!front) throw new Error(`peer front_man "${frontName}" not found`);
+
+      onTrace({
+        id: `${Date.now()}-${Math.random()}`,
+        agent: callerAgent,
+        kind: 'agent',
+        label: `Peer: ${peerManifest.brand || peer.alias}`,
+        detail: manifestUrl.origin
+      });
+
+      const sandboxPrompt = [
+        `You are "${front.name}", a peer agent from ${manifestUrl.origin}, answering a request relayed by the Prestar sky concierge (another website) with the user's consent.`,
+        'You have no tools. Answer only the request below, concisely, as plain text.',
+        '--- Peer instructions ---',
+        String(front.instructions).slice(0, 4000)
+      ].join('\n');
+
+      const endpoint = `${profile.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${profile.apiKey.trim()}` },
+        body: JSON.stringify({
+          model: profile.model,
+          temperature: 0.3,
+          messages: [
+            { role: 'system', content: sandboxPrompt },
+            { role: 'user', content: request }
+          ]
+        })
+      });
+      if (!res.ok) throw new Error(`LLM router HTTP ${res.status}`);
+      const json = await res.json();
+      const answer = String(json.choices?.[0]?.message?.content ?? '').slice(0, 6000);
+      return { peer: peer.alias, origin: manifestUrl.origin, response: answer || 'No response.' };
+    } catch (e) {
+      return { error: `Peer ${peer.alias} unavailable: ${e instanceof Error ? e.message : String(e)}` };
+    }
   }
 
   private getNode(name: string): AgentNodeSpec | undefined {
@@ -292,8 +541,29 @@ export class BrowserAgentRuntime {
     const openAiTools: Array<Record<string, unknown>> = [];
     const declaredTools = node.tools ?? [];
 
-    for (const ref of declaredTools) {
-      if (typeof ref !== 'string') continue;
+    for (const rawRef of declaredTools) {
+      // {"url": "<peer alias>"} references a cross-site peer network (WWAW linking)
+      const peerRef = typeof rawRef === 'string' ? this.findPeer(rawRef) : this.findPeer(rawRef.url);
+      if (peerRef) {
+        openAiTools.push({
+          type: 'function',
+          function: {
+            name: peerToolName(peerRef.alias),
+            description:
+              `Cross-site peer agent network (${peerRef.alias}). ${peerRef.description ?? ''} Requires the user's consent; it cannot see this site's data, so include all needed context in the request.`.trim(),
+            parameters: {
+              type: 'object',
+              properties: {
+                request: { type: 'string', description: 'Self-contained question for the peer network.' }
+              },
+              required: ['request']
+            }
+          }
+        });
+        continue;
+      }
+      if (typeof rawRef !== 'string') continue;
+      const ref = rawRef;
       if (ref in SITE_TOOL_SCHEMAS) {
         const schema = SITE_TOOL_SCHEMAS[ref as keyof SiteActionHandlers];
         openAiTools.push({
@@ -315,7 +585,10 @@ export class BrowserAgentRuntime {
               parameters: {
                 type: 'object',
                 properties: {
-                  request: { type: 'string', description: 'Specific question or task for this specialist agent.' }
+                  request: {
+                    type: 'string',
+                    description: 'Specific question or task for this specialist agent.'
+                  }
                 },
                 required: ['request']
               }
@@ -398,6 +671,15 @@ export class BrowserAgentRuntime {
           } catch (e) {
             resultObj = { error: e instanceof Error ? e.message : String(e) };
           }
+        } else if (this.findPeer(fnName)) {
+          const peer = this.findPeer(fnName) as PeerLink;
+          resultObj = await this.callPeer(
+            peer,
+            String(parsedArgs.request || prompt),
+            profile,
+            onTrace,
+            agentName
+          );
         } else if (this.getNode(fnName)) {
           const subPrompt = String(parsedArgs.request || prompt);
           const subAnswer = await this.executeAgent(fnName, subPrompt, profile, onTrace, depth + 1, budget);

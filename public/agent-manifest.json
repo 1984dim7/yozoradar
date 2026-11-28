@@ -11,13 +11,19 @@
         "astronomy",
         "weather",
         "3d-simulation",
-        "open-data"
+        "open-data",
+        "constellations",
+        "viirs-light-pollution",
+        "satellite-clouds"
       ],
       "sample_queries": [
         "Analyze tonight's sky here: when is the best stargazing window and can I see the Milky Way?",
         "How vivid will the sunset be here today? Aim the 3D sky toward the sunset.",
         "Move the observatory to Mauna Kea Summit and check the best stargazing time in the next 72 hours.",
-        "Scan nearby directions from here and move to the clearest dark-sky spot for tonight."
+        "Scan nearby directions from here and move to the clearest dark-sky spot for tonight.",
+        "Find Orion and jump to the next time it rises above the mountain skyline here.",
+        "Hide the HUD, switch to Photo mode and slowly pan for a Milky Way timelapse recording.",
+        "Ask the aurora desk peer whether tonight is worth watching for aurora from here."
       ]
     }
   ],
@@ -26,11 +32,13 @@
     "mock": false,
     "byok_router": "https://api.otari.ai/api/v1"
   },
-  "allowed_peers": [],
+  "allowed_peers": [
+    "./peers/aurora-desk/agent-manifest.json"
+  ],
   "peer_policy": {
     "mode": "consent",
     "deny_origins": [],
-    "note": "Runs client-side in the visitor's browser with user-supplied BYOK credentials. Peer contacts require explicit user consent."
+    "note": "Runs client-side in the visitor's browser with user-supplied BYOK credentials. Every peer origin requires explicit per-session user consent; peers run sandboxed (instructions only, no access to Prestar site actions), and absolute peer URLs must be HTTPS + CORS."
   },
   "agent_mcp": {
     "protocol": "nsdeploy-agent-mcp/v1",
@@ -55,7 +63,15 @@
         "url": "prestar_sky_observatory"
       }
     ],
-    "imports": [],
+    "imports": [
+      {
+        "alias": "aurora_space_weather_desk",
+        "url": "./peers/aurora-desk/agent-manifest.json",
+        "network": "aurora_space_weather_desk",
+        "front_man": "aurora_forecaster",
+        "description": "Demo peer network (separate WWAW manifest) that explains aurora visibility, Kp index thresholds by geomagnetic latitude, and space-weather viewing tips."
+      }
+    ],
     "link_updates": {
       "mode": "browser-local"
     }
@@ -77,7 +93,47 @@
       "set_time",
       "set_camera_view",
       "find_best_window",
-      "scan_nearby_clear_skies"
+      "scan_nearby_clear_skies",
+      "aim_at_target",
+      "set_display_options",
+      "get_live_cloud_crosscheck"
     ]
-  }
+  },
+  "data_sources": [
+    {
+      "name": "Open-Meteo forecast + geocoding",
+      "url": "https://open-meteo.com",
+      "keyless": true
+    },
+    {
+      "name": "AWS Terrarium DEM tiles",
+      "url": "https://registry.opendata.aws/terrain-tiles/",
+      "keyless": true
+    },
+    {
+      "name": "OpenStreetMap Overpass API",
+      "url": "https://overpass-api.de",
+      "keyless": true
+    },
+    {
+      "name": "NASA VIIRS Black Marble 2016 (bundled 0.1 deg grid, public domain)",
+      "url": "./data/viirs_lights_0p1.png",
+      "keyless": true
+    },
+    {
+      "name": "NASA GIBS geostationary IR (GOES-East/West, Himawari)",
+      "url": "https://gibs.earthdata.nasa.gov",
+      "keyless": true
+    },
+    {
+      "name": "RainViewer radar tiles",
+      "url": "https://www.rainviewer.com/api.html",
+      "keyless": true
+    },
+    {
+      "name": "CARTO Dark Matter basemap",
+      "url": "https://carto.com/basemaps",
+      "keyless": true
+    }
+  ]
 }

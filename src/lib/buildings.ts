@@ -10,6 +10,8 @@ export interface BuildingFetchResult {
 }
 
 const buildingCache = new Map<string, BuildingFetchResult>();
+/** In-flight requests are shared so duplicate callers never hit the public Overpass API twice. */
+const buildingInflight = new Map<string, Promise<BuildingFetchResult>>();
 const DEG2RAD = Math.PI / 180;
 
 interface OverpassNode {
@@ -45,6 +47,90 @@ function parseHeightMeters(tags?: Record<string, string>): number {
   return 11;
 }
 
+/**
+ * Angular skyline of nearby buildings (deg above the eye, 120 azimuth bins) for horizon-aware
+ * target rise searches. Matches SkyCanvas geometry: eye at y=0, footprints extruded from y=-2.
+ */
+export function computeBuildingHorizon(buildings: BuildingFootprint[], bins = 120): Float32Array {
+  const out = new Float32Array(bins);
+  const EYE_ABOVE_BASE = 2;
+  for (const b of buildings) {
+    const rise = b.heightM - EYE_ABOVE_BASE;
+    if (rise <= 0) continue;
+    const pts = b.polygonLocalXZ;
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, z1] = pts[i];
+      const [x2, z2] = pts[(i + 1) % pts.length];
+      const steps = Math.max(1, Math.ceil(Math.hypot(x2 - x1, z2 - z1) / 4));
+      for (let s = 0; s <= steps; s++) {
+        const x = x1 + ((x2 - x1) * s) / steps;
+        const z = z1 + ((z2 - z1) * s) / steps;
+        const dist = Math.hypot(x, z);
+        if (dist < 1) continue;
+        const az = ((Math.atan2(x, -z) * 180) / Math.PI + 360) % 360;
+        const ang = (Math.atan2(rise, dist) * 180) / Math.PI;
+        const idx = Math.floor((az / 360) * bins) % bins;
+        if (ang > out[idx]) out[idx] = ang;
+      }
+    }
+  }
+  return out;
+}
+
+// Keyless, CORS-enabled Overpass endpoints. The public mirror is only contacted when the primary
+// instance has not answered within HEDGE_DELAY_MS (hedged request — no doubled load in the normal case).
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+];
+const HEDGE_DELAY_MS = 4000;
+
+async function fetchOverpassHedged(query: string): Promise<{ elements?: unknown[] }> {
+  const body = `data=${encodeURIComponent(query)}`;
+  const controllers: AbortController[] = [];
+  let settled = false;
+  let primaryFailed: () => void = () => {};
+  const primaryFailure = new Promise<void>((resolve) => {
+    primaryFailed = resolve;
+  });
+  const attempt = async (url: string, waitFor: Promise<unknown> | null, timeoutMs: number) => {
+    if (waitFor) await waitFor;
+    if (settled) throw new Error('Overpass hedge not needed');
+    const ctrl = new AbortController();
+    controllers.push(ctrl);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body,
+        signal: ctrl.signal
+      });
+      if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
+      return (await res.json()) as { elements?: unknown[] };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const primary = attempt(OVERPASS_ENDPOINTS[0], null, 12000).catch((e) => {
+    primaryFailed();
+    throw e;
+  });
+  // Mirror starts after HEDGE_DELAY_MS, or immediately if the primary errors out first
+  const hedge = attempt(
+    OVERPASS_ENDPOINTS[1],
+    Promise.race([new Promise((r) => setTimeout(r, HEDGE_DELAY_MS)), primaryFailure]),
+    22000
+  );
+  try {
+    const data = await Promise.any([primary, hedge]);
+    settled = true;
+    return data;
+  } finally {
+    if (settled) controllers.forEach((c) => c.abort());
+  }
+}
+
 export async function fetchNearbyBuildings(
   lat: number,
   lon: number,
@@ -53,18 +139,28 @@ export async function fetchNearbyBuildings(
   const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
   const cached = buildingCache.get(key);
   if (cached) return cached;
+  const inflight = buildingInflight.get(key);
+  if (inflight) return inflight;
+  const request = fetchNearbyBuildingsUncached(lat, lon, radiusM, key);
+  buildingInflight.set(key, request);
+  try {
+    return await request;
+  } finally {
+    buildingInflight.delete(key);
+  }
+}
+
+async function fetchNearbyBuildingsUncached(
+  lat: number,
+  lon: number,
+  radiusM: number,
+  key: string
+): Promise<BuildingFetchResult> {
 
   const query = `[out:json][timeout:8];way["building"](around:${radiusM},${lat.toFixed(5)},${lon.toFixed(5)});out body;>;out skel qt;`;
 
   try {
-    const res = await fetch('https://overpass-api.de/api/interpreter', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-      body: `data=${encodeURIComponent(query)}`,
-      signal: AbortSignal.timeout(8500)
-    });
-    if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await fetchOverpassHedged(query);
     const elements = (data.elements ?? []) as Array<OverpassNode | OverpassWay>;
 
     const nodeMap = new Map<number, { lat: number; lon: number }>();

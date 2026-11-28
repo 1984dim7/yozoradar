@@ -1,4 +1,11 @@
 import type { LightDome, LightPollutionEstimate } from './types';
+import {
+  computeGridSkyglow,
+  getLoadedLightGrid,
+  mpsasToBortle,
+  ratioToMpsas,
+  type LightGrid
+} from './lightGrid';
 
 interface UrbanCenter {
   name: string;
@@ -18,7 +25,7 @@ const GLOBAL_URBAN_CENTERS: UrbanCenter[] = [
   { name: 'Atsugi / Shonan', lat: 35.44, lon: 139.36, flux: 0.95 },
   { name: 'Odawara', lat: 35.2646, lon: 139.1522, flux: 0.35 },
   { name: 'Gotemba', lat: 35.3087, lon: 138.9347, flux: 0.16 },
-  { name: 'Fujiyoshida', lat: 35.4875, lon: 138.8078, flux: 0.10 },
+  { name: 'Fujiyoshida', lat: 35.4875, lon: 138.8078, flux: 0.1 },
   { name: 'Numazu / Fuji', lat: 35.12, lon: 138.75, flux: 0.55 },
   { name: 'Shizuoka', lat: 34.9756, lon: 138.3828, flux: 1.1 },
   { name: 'Osaka', lat: 34.6937, lon: 135.5023, flux: 9.5 },
@@ -29,7 +36,7 @@ const GLOBAL_URBAN_CENTERS: UrbanCenter[] = [
   { name: 'Fukuoka', lat: 33.5902, lon: 130.4017, flux: 3.4 },
   { name: 'Sendai', lat: 38.2682, lon: 140.8694, flux: 2.4 },
   { name: 'Kofu', lat: 35.6621, lon: 138.5683, flux: 0.45 },
-  { name: 'Matsumoto', lat: 36.238, lon: 137.972, flux: 0.40 },
+  { name: 'Matsumoto', lat: 36.238, lon: 137.972, flux: 0.4 },
   { name: 'Seoul', lat: 37.5665, lon: 126.978, flux: 10.0 },
   { name: 'Shanghai', lat: 31.2304, lon: 121.4737, flux: 11.0 },
   { name: 'Beijing', lat: 39.9042, lon: 116.4074, flux: 10.5 },
@@ -89,7 +96,7 @@ function haversineAndBearing(
 
   const y = Math.sin(dLambda) * Math.cos(phi2);
   const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
-  const azimuthDeg = ((Math.atan2(y, x) * RAD2DEG) + 360) % 360;
+  const azimuthDeg = (Math.atan2(y, x) * RAD2DEG + 360) % 360;
 
   return { distanceKm, azimuthDeg };
 }
@@ -124,11 +131,158 @@ export function bortleToLimitingMag(bortle: number): number {
   return table[Math.min(9, Math.max(1, Math.round(bortle)))] ?? 5.5;
 }
 
+const COMPASS_16 = [
+  'N',
+  'NNE',
+  'NE',
+  'ENE',
+  'E',
+  'ESE',
+  'SE',
+  'SSE',
+  'S',
+  'SSW',
+  'SW',
+  'WSW',
+  'W',
+  'WNW',
+  'NW',
+  'NNW'
+];
+
+function findNearestCity(lat: number, lon: number): { name: string | null; distKm: number | null } {
+  let name: string | null = null;
+  let distKm: number | null = null;
+  for (const city of GLOBAL_URBAN_CENTERS) {
+    const { distanceKm } = haversineAndBearing(lat, lon, city.lat, city.lon);
+    if (distKm === null || distanceKm < distKm) {
+      distKm = distanceKm;
+      name = city.name;
+    }
+  }
+  return { name, distKm: distKm !== null ? Math.round(distKm) : null };
+}
+
+function smoothCircular(src: Float32Array, sigmaBins: number): Float32Array {
+  const n = src.length;
+  const out = new Float32Array(n);
+  const reach = Math.ceil(sigmaBins * 3);
+  const weights: number[] = [];
+  let wSum = 0;
+  for (let k = -reach; k <= reach; k++) {
+    const w = Math.exp(-(k * k) / (2 * sigmaBins * sigmaBins));
+    weights.push(w);
+    wSum += w;
+  }
+  for (let i = 0; i < n; i++) {
+    let acc = 0;
+    for (let k = -reach; k <= reach; k++) {
+      acc += src[(((i + k) % n) + n) % n] * weights[k + reach];
+    }
+    out[i] = acc / wSum;
+  }
+  return out;
+}
+
+/**
+ * VIIRS-grid model: integrates real satellite-measured upward radiance within 300 km, so rural towns,
+ * coastal strips and remote islands get their own zenith skyglow and directional horizon domes.
+ */
+function estimateFromGrid(
+  grid: LightGrid,
+  lat: number,
+  lon: number,
+  bortleOverride: number | undefined,
+  observerElevationM: number
+): LightPollutionEstimate {
+  const sg = computeGridSkyglow(grid, lat, lon, observerElevationM);
+  const modelMpsas = ratioToMpsas(sg.artificialRatio);
+  const estimatedBortle = mpsasToBortle(modelMpsas);
+  const bortle =
+    bortleOverride !== undefined ? Math.min(9, Math.max(1, Math.round(bortleOverride))) : estimatedBortle;
+
+  // Narrow city cores + broad scattered dome, compressed to the shader's 0..~1 range
+  const narrow = smoothCircular(sg.azimuthRaw, 1.6);
+  const broad = smoothCircular(sg.azimuthRaw, 5.0);
+  const domeShape = new Float32Array(72);
+  for (let i = 0; i < 72; i++) {
+    const raw = narrow[i] * 0.55 + broad[i] * 0.75;
+    domeShape[i] = 0.95 * (1 - Math.exp(-raw));
+  }
+
+  const ambientBase = Math.max(0, (bortle - 2) / 7) * 0.25;
+  const scaleFactor =
+    bortleOverride !== undefined ? Math.max(0.04, (bortle - 1) / Math.max(1, estimatedBortle - 1)) : 1;
+  const azimuthGlow = new Float32Array(72);
+  for (let i = 0; i < 72; i++) {
+    azimuthGlow[i] = Math.min(1.2, ambientBase + domeShape[i] * scaleFactor);
+  }
+
+  // Name horizon domes: greedy peak picking with 25 deg non-maximum suppression (saturated city
+  // skies produce plateaus), labelled by a catalogued city in that direction when one exists.
+  const domes: LightDome[] = [];
+  const taken = new Uint8Array(72);
+  const order = Array.from({ length: 72 }, (_, i) => i).sort((a, b) => sg.azimuthRaw[b] - sg.azimuthRaw[a]);
+  for (const i of order) {
+    if (domes.length >= 6) break;
+    const v = domeShape[i];
+    if (v < 0.04 || sg.azimuthRaw[i] <= 0) break;
+    if (taken[i]) continue;
+    for (let k = -5; k <= 5; k++) taken[(i + k + 72) % 72] = 1;
+    const azimuthDeg = i * 5 + 2.5;
+    const distanceKm = Math.round(sg.azimuthDistKm[i] || 0);
+    let cityName = `Town glow ${COMPASS_16[Math.round(azimuthDeg / 22.5) % 16]}`;
+    let bestScore = Infinity;
+    for (const city of GLOBAL_URBAN_CENTERS) {
+      const hb = haversineAndBearing(lat, lon, city.lat, city.lon);
+      let dAz = Math.abs(hb.azimuthDeg - azimuthDeg);
+      if (dAz > 180) dAz = 360 - dAz;
+      if (dAz > 14 || hb.distanceKm > 320 || hb.distanceKm < 3) continue;
+      const score = dAz / 14 + Math.abs(Math.log((hb.distanceKm + 5) / (distanceKm + 5)));
+      if (score < bestScore && score < 1.4) {
+        bestScore = score;
+        cityName = city.name;
+      }
+    }
+    let halfWidth = 1;
+    while (halfWidth < 12 && domeShape[(i + halfWidth) % 72] > v * 0.5) halfWidth++;
+    domes.push({
+      cityName,
+      azimuthDeg,
+      distanceKm,
+      intensity: v,
+      angularRadiusDeg: Math.max(10, Math.min(58, halfWidth * 5))
+    });
+  }
+  domes.sort((a, b) => b.intensity - a.intensity);
+
+  const nearest = findNearestCity(lat, lon);
+  return {
+    bortle,
+    zenithMpsas: bortleOverride !== undefined ? bortleToMpsas(bortle) : Math.round(modelMpsas * 100) / 100,
+    limitingMagnitude: bortleToLimitingMag(bortle),
+    domes: domes.slice(0, 6),
+    azimuthGlow,
+    nearestCity: nearest.name,
+    nearestCityDistKm: nearest.distKm,
+    source: 'viirs-grid',
+    artificialRatio: Math.round(sg.artificialRatio * 1000) / 1000
+  };
+}
+
 export function estimateLightPollution(
   lat: number,
   lon: number,
-  bortleOverride?: number
+  bortleOverride?: number,
+  observerElevationM = 0
 ): LightPollutionEstimate {
+  const grid = getLoadedLightGrid();
+  if (grid) return estimateFromGrid(grid, lat, lon, bortleOverride, observerElevationM);
+  return estimateFromCityModel(lat, lon, bortleOverride);
+}
+
+/** Fallback (grid not yet loaded / unavailable): compact 55-city Walker's-law model. */
+function estimateFromCityModel(lat: number, lon: number, bortleOverride?: number): LightPollutionEstimate {
   const domes: LightDome[] = [];
   let totalSkyFlux = 0;
   let nearestCity: string | null = null;
@@ -204,6 +358,7 @@ export function estimateLightPollution(
     domes: domes.slice(0, 6),
     azimuthGlow,
     nearestCity,
-    nearestCityDistKm: nearestCityDistKm !== null ? Math.round(nearestCityDistKm) : null
+    nearestCityDistKm: nearestCityDistKm !== null ? Math.round(nearestCityDistKm) : null,
+    source: 'city-model'
   };
 }

@@ -2,25 +2,60 @@
   "name": "Prestar Sky Observatory",
   "description": "Global browser-native 3D stargazing, 3-layer cloud scattering, terrain horizon, OSM building silhouette, and sunset glow observatory.",
   "url": "./",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "capabilities": {
     "streaming": false,
     "pushNotifications": false
   },
-  "defaultInputModes": ["text/plain"],
-  "defaultOutputModes": ["text/plain", "application/json"],
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain",
+    "application/json"
+  ],
   "skills": [
     {
       "id": "sky_forecast_and_3d_view",
       "name": "3D Sky & Weather Observatory",
       "description": "Evaluates 72-hour multi-layer clouds, Bortle light pollution, terrain ridges, and ephemeris for any point on Earth and aims the 3D sky viewport.",
-      "tags": ["astronomy", "weather", "stargazing", "sunset", "3d"]
+      "tags": [
+        "astronomy",
+        "weather",
+        "stargazing",
+        "sunset",
+        "3d"
+      ]
     },
     {
       "id": "nearby_clear_sky_radar",
       "name": "Nearby Clear & Dark Sky Radar",
       "description": "Batch-scans 12 surrounding directions (55 km and 110 km) to locate the clearest dark-sky spot tonight.",
-      "tags": ["geospatial", "weather", "radar"]
+      "tags": [
+        "geospatial",
+        "weather",
+        "radar"
+      ]
+    },
+    {
+      "id": "celestial_target_finder",
+      "name": "Constellation & Target Finder",
+      "description": "Finds constellations, planets, bright stars, the Moon, the Milky Way core, sunset or sunrise and jumps to the next time each clears the real terrain + building skyline.",
+      "tags": [
+        "astronomy",
+        "constellations",
+        "planning"
+      ]
+    },
+    {
+      "id": "live_cloud_crosscheck",
+      "name": "Live Satellite Cloud Cross-Check",
+      "description": "Overlays NASA GIBS geostationary infrared clouds and RainViewer radar on the site map to verify simulated clouds against reality.",
+      "tags": [
+        "weather",
+        "satellite",
+        "radar"
+      ]
     }
   ],
   "wwaw_manifest": "./agent-manifest.json"
