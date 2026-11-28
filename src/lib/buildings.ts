@@ -1,11 +1,24 @@
+export type BuildingKind = 'house' | 'apartments' | 'commercial' | 'industrial';
+
 export interface BuildingFootprint {
   id: number;
   polygonLocalXZ: Array<[number, number]>; // [xEastMeters, zSouthMeters]
   heightM: number;
+  kind: BuildingKind;
+  roofShape: 'flat' | 'pitched';
+  levels: number;
+}
+
+export interface RoadSegment {
+  id: number;
+  pointsXZ: Array<[number, number]>;
+  widthM: number;
+  isMajor: boolean;
 }
 
 export interface BuildingFetchResult {
   buildings: BuildingFootprint[];
+  roads: RoadSegment[];
   source: 'overpass' | 'none';
 }
 
@@ -45,6 +58,57 @@ function parseHeightMeters(tags?: Record<string, string>): number {
   if (bType === 'tower' || bType === 'skyscraper') return 65;
   if (bType === 'house' || bType === 'residential') return 8.5;
   return 11;
+}
+
+function classifyBuilding(
+  tags: Record<string, string> | undefined,
+  heightM: number,
+  polygonLen: number
+): { kind: BuildingKind; roofShape: 'flat' | 'pitched'; levels: number } {
+  const bType = (tags?.building ?? '').toLowerCase();
+  let kind: BuildingKind = 'house';
+  if (
+    /^(commercial|office|retail|hotel|public|school|university|hospital|train_station|supermarket)$/.test(bType) ||
+    heightM >= 26
+  ) {
+    kind = 'commercial';
+  } else if (/^(industrial|warehouse|factory|garage|garages)$/.test(bType)) {
+    kind = 'industrial';
+  } else if (/^(apartments|dormitory)$/.test(bType) || (heightM >= 10.5 && heightM < 26)) {
+    kind = 'apartments';
+  }
+
+  const tagRoof = (tags?.['roof:shape'] ?? '').toLowerCase();
+  const pitchedByTag = /^(gabled|hipped|pyramidal|pitched)$/.test(tagRoof);
+  const roofShape: 'flat' | 'pitched' =
+    pitchedByTag || (kind === 'house' && heightM <= 10.5 && polygonLen >= 3 && polygonLen <= 8)
+      ? 'pitched'
+      : 'flat';
+
+  const parsedLevels = tags?.['building:levels'] ? parseFloat(tags['building:levels']) : NaN;
+  const floorHeight = kind === 'commercial' ? 3.7 : kind === 'house' ? 3.1 : 3.2;
+  const levels =
+    !Number.isNaN(parsedLevels) && parsedLevels > 0 && parsedLevels < 200
+      ? Math.round(parsedLevels)
+      : Math.max(1, Math.round(heightM / floorHeight));
+
+  return { kind, roofShape, levels };
+}
+
+function classifyRoad(highway: string): { widthM: number; isMajor: boolean } {
+  switch (highway) {
+    case 'motorway':
+    case 'trunk':
+      return { widthM: 13, isMajor: true };
+    case 'primary':
+      return { widthM: 10, isMajor: true };
+    case 'secondary':
+      return { widthM: 8.5, isMajor: true };
+    case 'tertiary':
+      return { widthM: 7, isMajor: true };
+    default:
+      return { widthM: 5.2, isMajor: false };
+  }
 }
 
 /**
@@ -156,21 +220,26 @@ async function fetchNearbyBuildingsUncached(
   radiusM: number,
   key: string
 ): Promise<BuildingFetchResult> {
-
-  const query = `[out:json][timeout:8];way["building"](around:${radiusM},${lat.toFixed(5)},${lon.toFixed(5)});out body;>;out skel qt;`;
+  const roadRadius = Math.min(radiusM, 420);
+  const query = `[out:json][timeout:10];(way["building"](around:${radiusM},${lat.toFixed(5)},${lon.toFixed(5)});way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified)$"](around:${roadRadius},${lat.toFixed(5)},${lon.toFixed(5)}););out body;>;out skel qt;`;
 
   try {
     const data = await fetchOverpassHedged(query);
     const elements = (data.elements ?? []) as Array<OverpassNode | OverpassWay>;
 
     const nodeMap = new Map<number, { lat: number; lon: number }>();
-    const ways: OverpassWay[] = [];
+    const buildingWays: OverpassWay[] = [];
+    const roadWays: OverpassWay[] = [];
 
     for (const el of elements) {
       if (el.type === 'node') {
         nodeMap.set(el.id, { lat: el.lat, lon: el.lon });
-      } else if (el.type === 'way' && Array.isArray(el.nodes) && el.nodes.length >= 3) {
-        ways.push(el);
+      } else if (el.type === 'way' && Array.isArray(el.nodes) && el.nodes.length >= 2) {
+        if (el.tags?.building && el.nodes.length >= 3) {
+          buildingWays.push(el);
+        } else if (el.tags?.highway) {
+          roadWays.push(el);
+        }
       }
     }
 
@@ -179,7 +248,7 @@ async function fetchNearbyBuildingsUncached(
 
     const candidates: Array<{ fp: BuildingFootprint; dist2: number }> = [];
 
-    for (const way of ways) {
+    for (const way of buildingWays) {
       const polygonLocalXZ: Array<[number, number]> = [];
       let sumX = 0;
       let sumZ = 0;
@@ -214,27 +283,56 @@ async function fetchNearbyBuildingsUncached(
       if (dist2 < 64) continue;
 
       const heightM = parseHeightMeters(way.tags);
+      const { kind, roofShape, levels } = classifyBuilding(way.tags, heightM, polygonLocalXZ.length);
       candidates.push({
-        fp: { id: way.id, polygonLocalXZ, heightM },
+        fp: { id: way.id, polygonLocalXZ, heightM, kind, roofShape, levels },
         dist2
       });
     }
 
-    // Prioritize taller / closer prominent structures and cap at 180 for smooth 60fps
+    // Prioritize taller / closer prominent structures and cap at 260 for smooth 60fps
     candidates.sort((a, b) => {
       const scoreA = a.fp.heightM / Math.sqrt(a.dist2);
       const scoreB = b.fp.heightM / Math.sqrt(b.dist2);
       return scoreB - scoreA;
     });
 
-    const buildings = candidates.slice(0, 180).map((c) => c.fp);
+    const roadCandidates: Array<{ seg: RoadSegment; minDist2: number }> = [];
+    for (const way of roadWays) {
+      const pointsXZ: Array<[number, number]> = [];
+      let minDist2 = Infinity;
+      let valid = true;
+      for (const nid of way.nodes) {
+        const nd = nodeMap.get(nid);
+        if (!nd) {
+          valid = false;
+          break;
+        }
+        const x = (nd.lon - lon) * metersPerDegLon;
+        const z = -(nd.lat - lat) * metersPerDegLat;
+        pointsXZ.push([x, z]);
+        const d2 = x * x + z * z;
+        if (d2 < minDist2) minDist2 = d2;
+      }
+      if (!valid || pointsXZ.length < 2) continue;
+      const { widthM, isMajor } = classifyRoad(way.tags?.highway ?? 'residential');
+      roadCandidates.push({
+        seg: { id: way.id, pointsXZ, widthM, isMajor },
+        minDist2
+      });
+    }
+    roadCandidates.sort((a, b) => a.minDist2 - b.minDist2);
+
+    const buildings = candidates.slice(0, 260).map((c) => c.fp);
+    const roads = roadCandidates.slice(0, 220).map((c) => c.seg);
     const result: BuildingFetchResult = {
       buildings,
-      source: buildings.length > 0 ? 'overpass' : 'none'
+      roads,
+      source: buildings.length > 0 || roads.length > 0 ? 'overpass' : 'none'
     };
     buildingCache.set(key, result);
     return result;
   } catch {
-    return { buildings: [], source: 'none' };
+    return { buildings: [], roads: [], source: 'none' };
   }
 }

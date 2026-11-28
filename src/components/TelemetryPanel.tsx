@@ -13,6 +13,7 @@ interface TelemetryPanelProps {
   onToggleOpen: () => void;
   weather: HourlyWeather;
   weatherSource: 'open-meteo' | 'fallback';
+  mlCalibratedPairs?: number;
   celestial: CelestialSnapshot;
   scores: SkyScores;
   lightPollution: LightPollutionEstimate;
@@ -43,6 +44,7 @@ function CloudBar({ label, pct, color }: { label: string; pct: number; color: st
 const TelemetryBody: React.FC<TelemetryPanelProps> = ({
   weather,
   weatherSource,
+  mlCalibratedPairs = 0,
   celestial,
   scores,
   lightPollution,
@@ -101,7 +103,13 @@ const TelemetryBody: React.FC<TelemetryPanelProps> = ({
             Cloud Layers
           </span>
           <span className="text-[10px] font-mono-num text-slate-400">
-            {loadingData ? 'Syncing...' : weatherSource === 'open-meteo' ? 'Open-Meteo' : 'Sim'}
+            {loadingData
+              ? 'Syncing...'
+              : weatherSource === 'open-meteo'
+                ? mlCalibratedPairs > 0
+                  ? `Open-Meteo · ML (${(mlCalibratedPairs / 1000).toFixed(1)}k)`
+                  : 'Open-Meteo'
+                : 'Sim'}
           </span>
         </div>
         <CloudBar label="High (Cirrus · Sunset canvas)" pct={weather.cloudHigh} color="bg-amber-300/80" />

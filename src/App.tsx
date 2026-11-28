@@ -33,7 +33,13 @@ import { TargetFinder, type TargetGoMode, type TargetGoResult } from './componen
 import { TelemetryPanel } from './components/TelemetryPanel';
 import { TimelineBar } from './components/TimelineBar';
 import { computeCelestialSnapshot } from './lib/astronomy';
-import { computeBuildingHorizon, fetchNearbyBuildings, type BuildingFootprint } from './lib/buildings';
+import {
+  computeBuildingHorizon,
+  fetchNearbyBuildings,
+  type BuildingFootprint,
+  type RoadSegment
+} from './lib/buildings';
+import { getLoadedCloudCalibration, loadCloudCalibration } from './lib/cloudCalibration';
 import { loadLightGrid } from './lib/lightGrid';
 import { estimateLightPollution } from './lib/lightPollution';
 import {
@@ -85,6 +91,7 @@ export default function App() {
   const [forecast, setForecast] = useState<WeatherForecast | null>(null);
   const [terrain, setTerrain] = useState<TerrainProfile>(() => createFlatTerrain(980));
   const [buildings, setBuildings] = useState<BuildingFootprint[]>([]);
+  const [roads, setRoads] = useState<RoadSegment[]>([]);
   const [loadingData, setLoadingData] = useState(true);
 
   const [currentMs, setCurrentMs] = useState<number>(() => Date.now());
@@ -105,6 +112,7 @@ export default function App() {
   const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
   const [mapOverlay, setMapOverlay] = useState<MapOverlay>('none');
   const [lightGridReady, setLightGridReady] = useState(false);
+  const [cloudCalReady, setCloudCalReady] = useState(false);
   const [helpFirstRun] = useState(() => !readHelpSeen());
   const [helpOpen, setHelpOpen] = useState(() => !readHelpSeen());
   const [peers, setPeers] = useState<PeerLink[]>([]);
@@ -154,6 +162,9 @@ export default function App() {
     loadLightGrid().then((grid) => {
       if (active && grid) setLightGridReady(true);
     });
+    loadCloudCalibration().then((cal) => {
+      if (active && cal) setCloudCalReady(true);
+    });
     return () => {
       active = false;
     };
@@ -180,6 +191,7 @@ export default function App() {
     let active = true;
     setLoadingData(true);
     setBuildings([]);
+    setRoads([]);
     Promise.all([
       fetchWeatherForecast(location.lat, location.lon),
       fetchTerrainProfile(location.lat, location.lon)
@@ -194,7 +206,10 @@ export default function App() {
       setLoadingData(false);
     });
     fetchNearbyBuildings(location.lat, location.lon).then((bldg) => {
-      if (active) setBuildings(bldg.buildings);
+      if (active) {
+        setBuildings(bldg.buildings);
+        setRoads(bldg.roads);
+      }
     });
     return () => {
       active = false;
@@ -258,9 +273,12 @@ export default function App() {
         celestial.sun.altitudeDeg,
         celestial.moon.altitudeDeg,
         celestial.moon.illumination,
-        celestial.galacticCore.altitudeDeg
+        celestial.galacticCore.altitudeDeg,
+        terrain.observerElevationM
       ),
-    [activeWeather, lightPollution.bortle, celestial]
+    // cloudCalReady re-runs the calibrated score once cloud_calibration.json finishes loading
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeWeather, lightPollution.bortle, celestial, terrain.observerElevationM, cloudCalReady]
   );
 
   const bestWindows = useMemo(() => {
@@ -280,7 +298,8 @@ export default function App() {
       terrain.observerElevationM,
       lightPollution.bortle
     );
-  }, [forecast, location.lat, location.lon, terrain.observerElevationM, lightPollution.bortle]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [forecast, location.lat, location.lon, terrain.observerElevationM, lightPollution.bortle, cloudCalReady]);
 
   const buildingHorizon = useMemo(
     () => (showBuildings && buildings.length > 0 ? computeBuildingHorizon(buildings) : null),
@@ -828,6 +847,7 @@ export default function App() {
         lightPollution={lightPollution}
         terrain={terrain}
         buildings={buildings}
+        roads={roads}
         showBuildings={showBuildings}
         showLabels={showLabels}
         showConstellations={showConstellations}
@@ -1120,6 +1140,7 @@ export default function App() {
           onToggleOpen={() => setTelemetryOpen((v) => !v)}
           weather={activeWeather}
           weatherSource={forecast?.source ?? 'fallback'}
+          mlCalibratedPairs={cloudCalReady ? (getLoadedCloudCalibration()?.metarSkyModel?.samplePairs ?? 0) : 0}
           celestial={celestial}
           scores={scores}
           lightPollution={lightPollution}

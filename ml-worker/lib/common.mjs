@@ -314,3 +314,119 @@ export async function fetchMetarBatch(icaoList) {
   }
   return map;
 }
+
+/**
+ * Fetch historical hourly METAR sky cover observations from Iowa Environmental Mesonet (IEM).
+ * Returns Map<"${icao}:${hourKey}", metarRecord> choosing the report closest to each UTC hour.
+ */
+export async function fetchIemMetarArchive(icaoList, startDate, endDate) {
+  const unique = [...new Set(icaoList.filter(Boolean))];
+  const map = new Map();
+  if (unique.length === 0) return map;
+
+  const endInclusive = new Date(endDate.getTime() + 86400_000);
+  const bestDist = new Map();
+  const chunkSize = 15;
+  const dataFields = ['tmpc', 'dwpc', 'vsby', 'skyc1', 'skyc2', 'skyc3', 'skyc4', 'skyl1', 'skyl2', 'skyl3', 'skyl4', 'metar'];
+
+  for (let i = 0; i < unique.length; i += chunkSize) {
+    const chunk = unique.slice(i, i + chunkSize);
+    const url = new URL('https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py');
+    for (const st of chunk) url.searchParams.append('station', st);
+    for (const f of dataFields) url.searchParams.append('data', f);
+    url.searchParams.set('year1', String(startDate.getUTCFullYear()));
+    url.searchParams.set('month1', String(startDate.getUTCMonth() + 1));
+    url.searchParams.set('day1', String(startDate.getUTCDate()));
+    url.searchParams.set('year2', String(endInclusive.getUTCFullYear()));
+    url.searchParams.set('month2', String(endInclusive.getUTCMonth() + 1));
+    url.searchParams.set('day2', String(endInclusive.getUTCDate()));
+    url.searchParams.set('tz', 'Etc/UTC');
+    url.searchParams.set('format', 'onlycomma');
+    url.searchParams.set('latlon', 'no');
+    url.searchParams.set('elev', 'no');
+    url.searchParams.set('missing', 'M');
+    url.searchParams.set('trace', 'T');
+    url.searchParams.set('direct', 'no');
+    url.searchParams.set('report_type', '3');
+
+    try {
+      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(25000) });
+      if (!res.ok) continue;
+      const text = await res.text();
+      const lines = text.split('\n');
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#') || line.startsWith('station,')) continue;
+        const parts = line.split(',');
+        if (parts.length < 14) continue;
+
+        const station = parts[0].trim();
+        const valid = parts[1].trim();
+        const tmpc = parts[2].trim();
+        const dwpc = parts[3].trim();
+        const vsby = parts[4].trim();
+        const skyc = [parts[5], parts[6], parts[7], parts[8]].map((v) => v.trim().toUpperCase());
+        const skyl = [parts[9], parts[10], parts[11], parts[12]].map((v) => Number(v.trim()));
+        const metar = parts.slice(13).join(',').trim();
+
+        const ts = Date.parse(`${valid.replace(' ', 'T')}:00Z`);
+        if (!station || !Number.isFinite(ts)) continue;
+
+        let maxCover = 0;
+        let hasSkyCode = false;
+        let lowestBaseFt = null;
+        const cloudTokens = [];
+
+        for (let idx = 0; idx < 4; idx++) {
+          const code = skyc[idx];
+          const base = Number.isFinite(skyl[idx]) && skyl[idx] > 0 ? skyl[idx] : null;
+          if (base !== null && (lowestBaseFt === null || base < lowestBaseFt)) {
+            lowestBaseFt = base;
+          }
+          if (!code || code === 'M') continue;
+          const frac = COVER_FRACTION[code];
+          if (typeof frac === 'number') {
+            hasSkyCode = true;
+            if (frac > maxCover) maxCover = frac;
+            cloudTokens.push(`${code}${base ?? ''}`);
+          }
+        }
+
+        if (!hasSkyCode) {
+          if (/\b(CLR|SKC|CAVOK)\b/.test(metar)) {
+            maxCover = 0.0;
+          } else {
+            continue;
+          }
+        }
+
+        const hourKey = Math.round(ts / 3600_000);
+        const distFromHour = Math.abs(ts - hourKey * 3600_000);
+        const mapKey = `${station}:${hourKey}`;
+        const prevDist = bestDist.get(mapKey);
+        if (prevDist !== undefined && distFromHour >= prevDist) continue;
+
+        const tempNum = tmpc !== 'M' && tmpc !== '' ? Number(tmpc) : NaN;
+        const dewpNum = dwpc !== 'M' && dwpc !== '' ? Number(dwpc) : NaN;
+        const vsbyNum = vsby !== 'M' && vsby !== '' ? Number(vsby) : NaN;
+
+        bestDist.set(mapKey, distFromHour);
+        map.set(mapKey, {
+          icao: station,
+          reportTime: `${valid.replace(' ', 'T')}:00Z`,
+          cloudFrac: Number(maxCover.toFixed(2)),
+          lowestBaseFt,
+          visib: Number.isFinite(vsbyNum) ? vsbyNum : null,
+          tempC: Number.isFinite(tempNum) ? tempNum : null,
+          dewpC: Number.isFinite(dewpNum) ? dewpNum : null,
+          clouds: cloudTokens.join(' ')
+        });
+      }
+    } catch {
+      // Non-fatal if an IEM chunk times out or fails
+    }
+  }
+
+  return map;
+}

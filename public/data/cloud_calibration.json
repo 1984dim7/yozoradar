@@ -1,0 +1,62 @@
+{
+  "trainedAtUtc": "2026-11-28T11:06:03.953Z",
+  "uniqueObservations": 11050,
+  "satelliteIrModel": {
+    "samplePairs": 10952,
+    "features": [
+      "intercept",
+      "cloudLow",
+      "cloudMid",
+      "cloudHigh",
+      "humidity",
+      "tempNorm",
+      "sunAltNorm",
+      "leadHoursNorm",
+      "isMountain",
+      "isCoastalOrIsland"
+    ],
+    "weights": [
+      0.552574,
+      -0.011005,
+      0.036466,
+      -0.030954,
+      0.03065,
+      -0.183286,
+      -0.038193,
+      0,
+      -0.000566,
+      0.001569
+    ],
+    "metrics": {
+      "mae": 0.0763,
+      "rmse": 0.1089,
+      "r2": 0.1731
+    }
+  },
+  "metarSkyModel": {
+    "samplePairs": 6802,
+    "features": [
+      "intercept",
+      "cloudLow",
+      "cloudMid",
+      "cloudHigh",
+      "humidity",
+      "satIrMean",
+      "leadHoursNorm"
+    ],
+    "weights": [
+      0.21624,
+      0.216246,
+      0.177548,
+      0.086546,
+      0.0233,
+      0.277153,
+      0
+    ],
+    "metrics": {
+      "mae": 0.2536,
+      "rmse": 0.3017,
+      "r2": 0.1624
+    }
+  }
+}

@@ -89,9 +89,14 @@ function loadAllRecords(dataDir) {
         const rec = JSON.parse(line);
         const hourKey = Math.round(Date.parse(rec.capturedAtUtc) / 3600_000);
         const key = `${rec.siteId}:${hourKey}`;
-        // Prefer 'live' records (which have leads + metar) over 'backfill'
+        // Prefer 'live' records (which have leads + metar) over 'backfill',
+        // and prefer backfill records that include METAR over older metar:null backfill records.
         const prev = dedup.get(key);
-        if (!prev || (prev.source === 'backfill' && rec.source === 'live')) {
+        const shouldReplace =
+          !prev ||
+          (prev.source === 'backfill' && rec.source === 'live') ||
+          (prev.source === 'backfill' && rec.source === 'backfill' && !prev.metar && Boolean(rec.metar));
+        if (shouldReplace) {
           dedup.set(key, rec);
         }
       } catch {

@@ -1,4 +1,5 @@
 import { computeCelestialSnapshot } from './astronomy';
+import { predictCalibratedCloudBlock } from './cloudCalibration';
 import { bortleToLimitingMag } from './lightPollution';
 import type { BestWindowSummary, HourlyWeather, SkyScores, WeatherForecast } from './types';
 
@@ -145,14 +146,15 @@ export function computeSkyScores(
   sunAltDeg: number,
   moonAltDeg: number,
   moonIllum: number,
-  galacticCoreAltDeg: number
+  galacticCoreAltDeg: number,
+  elevationM = 0
 ): SkyScores {
   // 1. Stargazing Score (0..100)
-  // Cloud penalty: low clouds are opaque, mid clouds block most stars, high cirrus dims
-  const effectiveCloudBlock = Math.min(
-    1,
-    (weather.cloudLow * 1.0 + weather.cloudMid * 0.72 + weather.cloudHigh * 0.35) / 100
-  );
+  // Cloud penalty: calibrated by 11k-observation M1 Air ML model (Satellite IR + NOAA/IEM METAR)
+  const effectiveCloudBlock = predictCalibratedCloudBlock(weather, {
+    sunAltDeg,
+    elevationM
+  }).calibratedCloudBlock;
   const cloudClearFactor = Math.pow(1 - effectiveCloudBlock, 1.35);
 
   // Twilight penalty
@@ -257,7 +259,8 @@ export function findBestWindows(
       snap.sun.altitudeDeg,
       snap.moon.altitudeDeg,
       snap.moon.illumination,
-      snap.galacticCore.altitudeDeg
+      snap.galacticCore.altitudeDeg,
+      elevationM
     );
 
     hourlyScores.push({
