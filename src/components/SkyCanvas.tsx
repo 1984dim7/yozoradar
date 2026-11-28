@@ -9,7 +9,17 @@ import {
   galacticToEquatorialUnit,
   raDecToEquatorialUnit
 } from '../lib/astronomy';
-import type { BuildingFootprint, RoadSegment } from '../lib/buildings';
+import type { BuildingFootprint, RoadSegment, WaterBody } from '../lib/buildings';
+import type { PlateauMeshData } from '../lib/plateau';
+import { buildLandscapeGeometry, groundHeightSampler, sceneRadius, snowAndTreeLine } from './landscape';
+import {
+  ATMOSPHERE_GLSL,
+  SHARED_NOISE_GLSL,
+  TERRAIN_FRAGMENT_SHADER,
+  TERRAIN_VERTEX_SHADER,
+  WATER_FRAGMENT_SHADER,
+  WATER_VERTEX_SHADER
+} from './sceneShaders';
 import { CONSTELLATIONS, constellationCentroid } from '../lib/constellations';
 import type {
   CelestialSnapshot,
@@ -40,6 +50,10 @@ interface SkyCanvasProps {
   terrain: TerrainProfile;
   buildings: BuildingFootprint[];
   roads?: RoadSegment[];
+  /** OSM lakes / reservoirs / river areas for the 3D water surface */
+  waterBodies?: WaterBody[];
+  /** PLATEAU 3D Tiles mesh; when present it replaces the OSM building extrusions */
+  plateau?: PlateauMeshData | null;
   showBuildings: boolean;
   showLabels: boolean;
   showConstellations: boolean;
@@ -61,76 +75,6 @@ interface ProjectedLabel {
   y: number;
   sub?: string;
 }
-
-const SHARED_NOISE_GLSL = /* glsl */ `
-  float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-  }
-
-  float noise2(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-  }
-
-  float fbm5(vec2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-    for (int i = 0; i < 5; i++) {
-      v += a * noise2(p);
-      p = rot * p * 2.04 + vec2(17.1, 31.7);
-      a *= 0.5;
-    }
-    return v;
-  }
-
-  float fbm3(vec2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-    for (int i = 0; i < 3; i++) {
-      v += a * noise2(p);
-      p = rot * p * 2.03 + vec2(13.7, 29.1);
-      a *= 0.5;
-    }
-    return v;
-  }
-
-  float sampleLightGlow(float azNorm, float glowArr[72]) {
-    float fIdx = azNorm * 72.0;
-    int i0 = int(mod(floor(fIdx), 72.0));
-    int i1 = int(mod(float(i0 + 1), 72.0));
-    float frac = fract(fIdx);
-    float g0 = 0.0;
-    float g1 = 0.0;
-    for (int i = 0; i < 72; i++) {
-      if (i == i0) g0 = glowArr[i];
-      if (i == i1) g1 = glowArr[i];
-    }
-    return mix(g0, g1, frac);
-  }
-
-  float evalCloudLayerMask(vec2 proj, float cover, float scale, vec2 drift, float threshLow, float threshHigh, float soften) {
-    if (cover <= 0.02) return 0.0;
-    vec2 uv = proj * scale + drift;
-    float n = fbm3(uv);
-    float thresh = mix(threshHigh, threshLow, cover);
-    return smoothstep(thresh, thresh + soften, n);
-  }
-
-  vec3 acesTonemap(vec3 c) {
-    vec3 x = max(c, vec3(0.0));
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-  }
-`;
 
 const SKY_VERTEX_SHADER = /* glsl */ `
   varying vec3 vWorldDir;
@@ -492,55 +436,6 @@ const CONSTELLATION_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-const GROUND_VERTEX_SHADER = /* glsl */ `
-  varying vec3 vWorldPos;
-  void main() {
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorldPos = wp.xyz;
-    gl_Position = projectionMatrix * viewMatrix * wp;
-  }
-`;
-
-const GROUND_FRAGMENT_SHADER = /* glsl */ `
-  precision highp float;
-  uniform vec3 uFogColor;
-  uniform vec3 uMoonDir;
-  uniform float uMoonIllum;
-  uniform float uNight;
-  uniform float uBortle;
-  uniform float uHasBuildings;
-  varying vec3 vWorldPos;
-
-  ${SHARED_NOISE_GLSL}
-
-  void main() {
-    float dist = length(vWorldPos.xz);
-    float g1 = fbm3(vWorldPos.xz * 0.075);
-    float g2 = fbm3(vWorldPos.xz * 0.45);
-    float micro = 0.80 + 0.26 * g1 + 0.12 * g2;
-
-    float urbanBlend = clamp(max(uHasBuildings, (uBortle - 3.5) / 5.5), 0.0, 1.0);
-    vec3 ruralNight = vec3(0.005, 0.007, 0.006);
-    vec3 urbanNight = vec3(0.009, 0.011, 0.015);
-    vec3 ruralDay = vec3(0.055, 0.075, 0.042);
-    vec3 urbanDay = vec3(0.075, 0.078, 0.085);
-
-    vec3 baseNight = mix(ruralNight, urbanNight, urbanBlend);
-    vec3 baseDay = mix(ruralDay, urbanDay, urbanBlend);
-    vec3 col = mix(baseDay, baseNight, uNight) * micro;
-
-    // Subtle moonlight & urban skyglow spill onto the ground plane
-    float moonAbove = smoothstep(-0.02, 0.12, uMoonDir.y);
-    float moonLight = pow(clamp(uMoonIllum, 0.0, 1.0), 2.2) * moonAbove * 0.020 * uNight;
-    float skySpill = clamp((uBortle - 2.0) / 7.0, 0.0, 1.0) * 0.012 * uNight;
-    col += vec3(0.012, 0.016, 0.026) * moonLight + vec3(0.016, 0.014, 0.012) * skySpill;
-
-    float fog = smoothstep(50.0, 560.0, dist);
-    col = mix(col, uFogColor, fog * 0.88);
-    gl_FragColor = vec4(acesTonemap(col), 1.0);
-  }
-`;
-
 const ROAD_VERTEX_SHADER = /* glsl */ `
   attribute vec2 aUv;
   attribute float aMajor;
@@ -560,12 +455,12 @@ const ROAD_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
   uniform vec3 uFogColor;
   uniform float uNight;
-  uniform float uBortle;
   varying vec3 vWorldPos;
   varying vec2 vUv;
   varying float vMajor;
 
   ${SHARED_NOISE_GLSL}
+  ${ATMOSPHERE_GLSL}
 
   void main() {
     float dist = length(vWorldPos.xz);
@@ -593,39 +488,13 @@ const ROAD_FRAGMENT_SHADER = /* glsl */ `
     vec3 lampTint = mix(vec3(0.95, 0.68, 0.36), vec3(0.86, 0.88, 0.98), vMajor * 0.55);
     col += lampTint * pool * lampPower * distFade * (0.045 + 0.045 * vMajor);
 
-    float fog = smoothstep(55.0, 560.0, dist);
-    col = mix(col, uFogColor, fog * 0.88);
-    gl_FragColor = vec4(acesTonemap(col), 1.0);
-  }
-`;
-
-const TERRAIN_VERTEX_SHADER = /* glsl */ `
-  attribute float aElevFrac;
-  varying vec3 vWorldPos;
-  varying float vElevFrac;
-  void main() {
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorldPos = wp.xyz;
-    vElevFrac = aElevFrac;
-    gl_Position = projectionMatrix * viewMatrix * wp;
-  }
-`;
-
-const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
-  precision highp float;
-  uniform vec3 uBaseColor;
-  uniform vec3 uFogColor;
-  uniform float uNight;
-  varying vec3 vWorldPos;
-  varying float vElevFrac;
-
-  ${SHARED_NOISE_GLSL}
-
-  void main() {
-    // Subtle atmospheric haze pooling in valleys near the horizon while keeping the ridge crest crisp
-    float ridgeMist = (1.0 - smoothstep(0.15, 0.92, vElevFrac)) * mix(0.45, 0.18, uNight);
-    vec3 col = mix(uBaseColor, uFogColor * mix(0.85, 0.42, uNight), ridgeMist);
-    gl_FragColor = vec4(acesTonemap(col), 1.0);
+    // Daylight / moonlight response so asphalt sits in the same light as the terrain plate
+    float sunUp = smoothstep(-0.03, 0.2, uSunDir.y);
+    col *= mix(1.0, 0.75 + 0.5 * sunUp, 1.0 - uNight);
+    col *= mix(1.0, 1.7, uExposureBoost * uNight);
+    // Low urban haze + aerial perspective (same law as terrain, so the plate edge never shows)
+    col = mix(col, uFogColor, smoothstep(90.0, 620.0, dist) * 0.22);
+    gl_FragColor = vec4(finishSurface(col, normalize(vWorldPos), dist, uObsElevM), 1.0);
   }
 `;
 
@@ -635,6 +504,9 @@ const BUILDING_VERTEX_SHADER = /* glsl */ `
   attribute float aSeed;
   attribute float aHeight;
   attribute float aKind;
+  #ifdef FAR_SKYLINE
+  attribute float aDistScale;
+  #endif
   varying vec3 vWorldPos;
   varying vec3 vNormal;
   varying vec2 vUv;
@@ -642,6 +514,7 @@ const BUILDING_VERTEX_SHADER = /* glsl */ `
   varying float vSeed;
   varying float vHeight;
   varying float vKind;
+  varying float vDistScale;
   void main() {
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vWorldPos = wp.xyz;
@@ -651,6 +524,11 @@ const BUILDING_VERTEX_SHADER = /* glsl */ `
     vSeed = aSeed;
     vHeight = aHeight;
     vKind = aKind;
+    #ifdef FAR_SKYLINE
+    vDistScale = aDistScale;
+    #else
+    vDistScale = 1.0;
+    #endif
     gl_Position = projectionMatrix * viewMatrix * wp;
   }
 `;
@@ -660,11 +538,7 @@ const BUILDING_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uBaseColor;
   uniform vec3 uFogColor;
   uniform vec3 uRimColor;
-  uniform vec3 uSunDir;
-  uniform vec3 uMoonDir;
-  uniform float uMoonIllum;
   uniform float uNight;
-  uniform float uBortle;
   varying vec3 vWorldPos;
   varying vec3 vNormal;
   varying vec2 vUv;
@@ -672,8 +546,10 @@ const BUILDING_FRAGMENT_SHADER = /* glsl */ `
   varying float vSeed;
   varying float vHeight;
   varying float vKind;
+  varying float vDistScale;
 
   ${SHARED_NOISE_GLSL}
+  ${ATMOSPHERE_GLSL}
 
   float bhash(vec2 p) {
     p = fract(p * vec2(233.34, 851.73));
@@ -683,7 +559,8 @@ const BUILDING_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     vec3 n = normalize(vNormal);
-    float dist = length(vWorldPos.xz);
+    float dist = length(vWorldPos.xz) * vDistScale;
+    vec3 viewDir = normalize(vWorldPos);
     float seedVar = bhash(vec2(vSeed, 1.7));
 
     // Archetype material tint: 0=house, 1=apartments, 2=commercial, 3=industrial
@@ -765,11 +642,19 @@ const BUILDING_FRAGMENT_SHADER = /* glsl */ `
           smoothstep(0.68 - fw.y, 0.68 + fw.y, f.y) * (1.0 - smoothstep(0.88 - fw.y, 0.88 + fw.y, f.y));
       }
 
+      // Sub-pixel window grids alias into a checkerboard: converge to the average glazing ratio
+      pane = mix(pane, vKind > 1.5 && vKind < 2.5 ? 0.45 : 0.3, smoothstep(200.0, 620.0, dist));
+
       float isGroundFloor = 1.0 - step(floorH, vUv.y);
       float belowRoof = step(vUv.y, vHeight - 0.85) * step(1.2, vUv.y + isGroundFloor * 1.2);
       pane *= belowRoof;
 
       float rnd = bhash(cell + vec2(vSeed * 0.137, vSeed * 0.071));
+      // Offices light up whole floors (late shifts / cleaning crews), homes room by room
+      if (vKind > 1.5 && vKind < 2.5) {
+        float floorRnd = bhash(vec2(cell.y, vSeed * 0.31));
+        rnd = mix(rnd, floorRnd, 0.62);
+      }
       float baseOcc = vKind < 0.5 ? 0.16 : (vKind < 1.5 ? 0.22 : (vKind < 2.5 ? 0.28 : 0.08));
       float litFrac = uNight * (baseOcc + 0.12 * clamp((uBortle - 3.0) / 6.0, 0.0, 1.0));
       if (vKind > 1.5 && vKind < 2.5 && isGroundFloor > 0.5) {
@@ -789,8 +674,13 @@ const BUILDING_FRAGMENT_SHADER = /* glsl */ `
       float interiorGrad = 0.65 + 0.35 * f.y;
       float windowFade = 1.0 - smoothstep(140.0, 460.0, dist);
 
-      // Unlit glass reflects sky/horizon subtly
-      col = mix(col, uFogColor * 0.65 + uRimColor * 0.18, pane * (1.0 - lit) * 0.42);
+      // Unlit glass mirrors the actual sky (sunset fire on curtain walls, dark sky at night)
+      vec3 rdir = reflect(viewDir, n);
+      float glassF = 0.06 + 0.94 * pow(1.0 - clamp(dot(-viewDir, n), 0.0, 1.0), 5.0);
+      float glassAmt = vKind > 1.5 && vKind < 2.5 ? 0.85 : 0.5;
+      vec3 skyRefl = atmoSkyColor(vec3(rdir.x, abs(rdir.y), rdir.z));
+      vec3 glassCol = mix(uFogColor * 0.65 + uRimColor * 0.18, skyRefl * 0.9, 0.35 + 0.65 * glassF);
+      col = mix(col, glassCol, clamp(pane * (1.0 - lit) * (0.42 * glassAmt + 0.3 * glassF), 0.0, 0.95));
       col += winCol * lit * curtain * interiorGrad * uNight * (0.10 + 0.34 * windowFade);
       col += winCol * litFrac * 0.025 * (1.0 - windowFade) * uNight;
 
@@ -803,10 +693,10 @@ const BUILDING_FRAGMENT_SHADER = /* glsl */ `
       col += uRimColor * rim * 0.38;
     }
 
-    // Aerial perspective fog into unified horizon color + ACES tone mapping
-    float fog = smoothstep(45.0, 560.0, dist);
-    col = mix(col, uFogColor, fog * 0.78);
-    gl_FragColor = vec4(acesTonemap(col), 1.0);
+    // Photo mode lifts the dark-adapted facades, then low urban haze + shared aerial perspective
+    col *= mix(1.0, 1.55, uExposureBoost * uNight);
+    col = mix(col, uFogColor, smoothstep(70.0, 620.0, dist) * 0.26);
+    gl_FragColor = vec4(finishSurface(col, viewDir, dist, uObsElevM + max(vWorldPos.y + 2.0, 0.0) * vDistScale), 1.0);
   }
 `;
 
@@ -923,47 +813,6 @@ function detectLowPowerDevice(): boolean {
   return coarse || cores <= 4 || mem <= 4;
 }
 
-function buildTerrainGeometry(terrain: TerrainProfile): THREE.BufferGeometry {
-  const bins = terrain.horizonAnglesRad.length || 120;
-  const radius = 600;
-  const bottomY = -100;
-  const positions: number[] = [];
-  const elevFracs: number[] = [];
-  const indices: number[] = [];
-
-  for (let i = 0; i <= bins; i++) {
-    const binIdx = i % bins;
-    const az = (binIdx / bins) * Math.PI * 2;
-    const elevAngle = terrain.horizonAnglesRad[binIdx] ?? 0;
-    const topY = Math.tan(Math.max(0, elevAngle)) * radius;
-
-    const x = radius * Math.sin(az);
-    const z = -radius * Math.cos(az);
-
-    positions.push(x, topY, z);
-    elevFracs.push(1.0);
-    positions.push(x, bottomY, z);
-    elevFracs.push(0.0);
-  }
-
-  for (let i = 0; i < bins; i++) {
-    const topA = i * 2;
-    const botA = i * 2 + 1;
-    const topB = (i + 1) * 2;
-    const botB = (i + 1) * 2 + 1;
-
-    indices.push(topA, botA, topB);
-    indices.push(topB, botA, botB);
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('aElevFrac', new THREE.Float32BufferAttribute(elevFracs, 1));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
-}
-
 const BUILDING_KIND_NUM: Record<BuildingFootprint['kind'], number> = {
   house: 0,
   apartments: 1,
@@ -971,7 +820,7 @@ const BUILDING_KIND_NUM: Record<BuildingFootprint['kind'], number> = {
   industrial: 3
 };
 
-function buildBuildingsGeometry(buildings: BuildingFootprint[]): THREE.BufferGeometry {
+function buildBuildingsGeometry(buildings: BuildingFootprint[], ground: GroundFn = FLAT_GROUND): THREE.BufferGeometry {
   if (buildings.length === 0) {
     return new THREE.BufferGeometry();
   }
@@ -982,12 +831,15 @@ function buildBuildingsGeometry(buildings: BuildingFootprint[]): THREE.BufferGeo
   const seeds: number[] = [];
   const heights: number[] = [];
   const kinds: number[] = [];
-  const baseY = -2.0;
 
   for (const b of buildings) {
     const pts = b.polygonLocalXZ;
     const n = pts.length;
     if (n < 3) continue;
+    // Seat on the lowest footprint corner (uphill walls simply continue into the slope)
+    let baseY = Infinity;
+    for (const [px, pz] of pts) baseY = Math.min(baseY, ground(px, pz));
+    baseY -= 0.15;
     const topY = baseY + b.heightM;
     const h = b.heightM;
     const seed = (b.id % 9973) + 0.5;
@@ -1091,7 +943,7 @@ function buildBuildingsGeometry(buildings: BuildingFootprint[]): THREE.BufferGeo
   return geo;
 }
 
-function buildRoadsGeometry(roads: RoadSegment[]): THREE.BufferGeometry {
+function buildRoadsGeometry(roads: RoadSegment[], ground: GroundFn = FLAT_GROUND): THREE.BufferGeometry {
   if (roads.length === 0) {
     return new THREE.BufferGeometry();
   }
@@ -1099,7 +951,9 @@ function buildRoadsGeometry(roads: RoadSegment[]): THREE.BufferGeometry {
   const positions: number[] = [];
   const uvs: number[] = [];
   const majors: number[] = [];
-  const roadY = -1.94;
+  // Ribbons drape over the blended terrain: segments are split every ~12 m and lifted 12 cm
+  const ROAD_LIFT = 0.12;
+  const MAX_PIECE = 12;
 
   for (const r of roads) {
     const pts = r.pointsXZ;
@@ -1107,6 +961,12 @@ function buildRoadsGeometry(roads: RoadSegment[]): THREE.BufferGeometry {
     const halfW = r.widthM * 0.5;
     const major = r.isMajor ? 1 : 0;
     let distAlong = 0;
+
+    const push = (x: number, z: number, u: number, v: number) => {
+      positions.push(x, ground(x, z) + ROAD_LIFT, z);
+      uvs.push(u, v);
+      majors.push(major);
+    };
 
     for (let i = 0; i < pts.length - 1; i++) {
       const [x1, z1] = pts[i];
@@ -1118,23 +978,25 @@ function buildRoadsGeometry(roads: RoadSegment[]): THREE.BufferGeometry {
 
       const nx = (-dz / segLen) * halfW;
       const nz = (dx / segLen) * halfW;
-      const u1 = distAlong;
-      const u2 = distAlong + segLen;
-      distAlong = u2;
+      const pieces = Math.max(1, Math.ceil(segLen / MAX_PIECE));
+      for (let k = 0; k < pieces; k++) {
+        const t1 = k / pieces;
+        const t2 = (k + 1) / pieces;
+        const ax = x1 + dx * t1;
+        const az = z1 + dz * t1;
+        const bx = x1 + dx * t2;
+        const bz = z1 + dz * t2;
+        const u1 = distAlong + segLen * t1;
+        const u2 = distAlong + segLen * t2;
+        push(ax - nx, az - nz, u1, 0);
+        push(ax + nx, az + nz, u1, 1);
+        push(bx + nx, bz + nz, u2, 1);
 
-      const push = (x: number, z: number, u: number, v: number) => {
-        positions.push(x, roadY, z);
-        uvs.push(u, v);
-        majors.push(major);
-      };
-
-      push(x1 - nx, z1 - nz, u1, 0);
-      push(x1 + nx, z1 + nz, u1, 1);
-      push(x2 + nx, z2 + nz, u2, 1);
-
-      push(x1 - nx, z1 - nz, u1, 0);
-      push(x2 + nx, z2 + nz, u2, 1);
-      push(x2 - nx, z2 - nz, u2, 0);
+        push(ax - nx, az - nz, u1, 0);
+        push(bx + nx, bz + nz, u2, 1);
+        push(bx - nx, bz - nz, u2, 0);
+      }
+      distAlong += segLen;
     }
   }
 
@@ -1145,6 +1007,241 @@ function buildRoadsGeometry(roads: RoadSegment[]): THREE.BufferGeometry {
   return geo;
 }
 
+/** PLATEAU merged mesh -> the same attribute layout as OSM buildings (shared relighting shader) */
+type GroundFn = (x: number, z: number) => number;
+const FLAT_GROUND: GroundFn = () => -2;
+
+function buildPlateauGeometry(data: PlateauMeshData, ground: GroundFn = FLAT_GROUND): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  // Seat every building (base snapped to -2 by the loader) on the blended terrain surface
+  const pos = new Float32Array(data.positions);
+  for (let i = 0, n = pos.length / 3; i < n; i++) {
+    pos[i * 3 + 1] += ground(data.anchors[i * 2], data.anchors[i * 2 + 1]) + 2;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+  geo.setAttribute('aUv', new THREE.BufferAttribute(data.uvs, 2));
+  geo.setAttribute('aRoof', new THREE.BufferAttribute(data.roofs, 1));
+  geo.setAttribute('aSeed', new THREE.BufferAttribute(data.seeds, 1));
+  geo.setAttribute('aHeight', new THREE.BufferAttribute(data.heights, 1));
+  geo.setAttribute('aKind', new THREE.BufferAttribute(data.kinds, 1));
+  geo.setIndex(new THREE.BufferAttribute(data.index, 1));
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+const STREET_LAMP_VERTEX_SHADER = /* glsl */ `
+  attribute float aMajor;
+  attribute float aPhase;
+  uniform float uNight;
+  uniform float uPixelRatio;
+  uniform float uExposureBoost;
+  varying float vAlpha;
+  varying vec3 vColor;
+  void main() {
+    vec4 mv = viewMatrix * modelMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float dist = length(mv.xyz);
+    float flick = 0.94 + 0.06 * step(0.985, fract(sin(aPhase * 91.7) * 43758.5)) ;
+    vAlpha = uNight * (1.0 - smoothstep(260.0, 560.0, dist)) * flick * mix(0.75, 1.0, uExposureBoost);
+    vColor = mix(vec3(1.0, 0.70, 0.40), vec3(0.88, 0.92, 1.0), aMajor * step(0.45, fract(aPhase * 7.31)));
+    gl_PointSize = vAlpha < 0.01 ? 0.0 : clamp((mix(140.0, 190.0, aMajor) / max(dist, 1.0)) * uPixelRatio, 1.2, 18.0);
+  }
+`;
+
+const STREET_LAMP_FRAGMENT_SHADER = /* glsl */ `
+  varying float vAlpha;
+  varying vec3 vColor;
+  void main() {
+    vec2 c = gl_PointCoord - vec2(0.5);
+    float d2 = dot(c, c) * 4.0;
+    if (d2 > 1.0) discard;
+    float core = exp(-d2 * 18.0);
+    float halo = exp(-d2 * 4.0) * 0.22;
+    gl_FragColor = vec4(vColor * (core * 1.25 + halo) * vAlpha, 1.0);
+  }
+`;
+
+/** Street-lamp heads placed exactly where the road shader paints its light pools */
+function buildStreetLampGeometry(roads: RoadSegment[], ground: GroundFn = FLAT_GROUND): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const majors: number[] = [];
+  const phases: number[] = [];
+  for (const r of roads) {
+    const pts = r.pointsXZ;
+    if (pts.length < 2) continue;
+    const spacing = r.isMajor ? 28 : 38;
+    const lampH = r.isMajor ? 8.5 : 5.8;
+    const side = r.widthM * 0.5 + 0.4;
+    let along = 0;
+    let nextLamp = spacing * 0.5;
+    let k = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x1, z1] = pts[i];
+      const [x2, z2] = pts[i + 1];
+      const len = Math.hypot(x2 - x1, z2 - z1);
+      if (len < 0.5) continue;
+      while (nextLamp <= along + len) {
+        const t = (nextLamp - along) / len;
+        const nx = -(z2 - z1) / len;
+        const nz = (x2 - x1) / len;
+        const sgn = r.isMajor ? (k % 2 === 0 ? 1 : -1) : 1;
+        const x = x1 + (x2 - x1) * t + nx * side * sgn * 0.55;
+        const z = z1 + (z2 - z1) * t + nz * side * sgn * 0.55;
+        if (Math.hypot(x, z) > 6) {
+          pos.push(x, ground(x, z) + 2 + lampH - 2, z);
+          majors.push(r.isMajor ? 1 : 0);
+          phases.push((r.id % 997) * 0.37 + k * 1.618);
+        }
+        nextLamp += spacing;
+        k++;
+      }
+      along += len;
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('aMajor', new THREE.Float32BufferAttribute(majors, 1));
+  geo.setAttribute('aPhase', new THREE.Float32BufferAttribute(phases, 1));
+  return geo;
+}
+
+/**
+ * Procedural distant city skyline (0.65 - 6 km): block-scale extrusions on flat lowland where the
+ * VIIRS light-pollution map says the city continues past the 550 m OSM/PLATEAU radius. Placed on
+ * the real terrain in compressed scene space with exact angular size, lit by the building shader.
+ */
+function buildFarSkylineGeometry(
+  terrain: TerrainProfile,
+  glow72: ArrayLike<number>,
+  bortle: number,
+  waterBodies: WaterBody[],
+  lowPower: boolean
+): THREE.BufferGeometry {
+  const grid = terrain.grid;
+  const geo = new THREE.BufferGeometry();
+  // Only where the observer itself stands in a real city (VIIRS Bortle >= 6); the azimuthal glow
+  // alone can come from a metropolis 80 km away and must not sprout towers next to a lake.
+  // Needs the real DEM: without the sea mask the flat fallback would sprout blocks on the ocean
+  if (!grid || bortle < 6 || terrain.source !== 'aws-terrarium') return geo;
+  const maxD = lowPower ? 3600 : 6200;
+  const maxBoxes = lowPower ? 1200 : 3400;
+  const obs = grid.demObserverElevM;
+  const bortleN = Math.min(1, Math.max(0, (bortle - 5.5) / 3.5));
+  let seed = 9187;
+  const rnd = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const pos: number[] = [];
+  const nrm: number[] = [];
+  const uv: number[] = [];
+  const roofs: number[] = [];
+  const seeds: number[] = [];
+  const heights: number[] = [];
+  const kinds: number[] = [];
+  const scales: number[] = [];
+  let boxes = 0;
+  const az = grid.azimuths;
+  for (let r = 0; r < grid.rings - 1 && boxes < maxBoxes; r++) {
+    const d0 = grid.ringDistM[r];
+    const d1 = grid.ringDistM[r + 1];
+    if (d0 < 640 || d0 > maxD) continue;
+    for (let a = 0; a < az && boxes < maxBoxes; a++) {
+      const gi = r * az + a;
+      if (grid.seaMask[gi] > 0.2 || grid.normals[gi * 3 + 1] < 0.965) continue;
+      const e = grid.elevM[gi];
+      if (e > obs + 140 || e < obs - 220) continue;
+      const g = glow72[Math.floor((a / az) * 72) % 72] ?? 0;
+      const density = Math.min(1, bortleN * (0.55 + 0.5 * Math.min(1, g))) * (1 - Math.min(1, (d0 - 640) / (maxD * 1.25)));
+      if (density < 0.12) continue;
+      const cellW = (2 * Math.PI * ((d0 + d1) / 2)) / az;
+      const lotM = 34 + d0 * 0.006;
+      const count = Math.min(5, Math.floor(((d1 - d0) * cellW) / (lotM * lotM) * density * 0.42 + rnd()));
+      // One street-grid orientation per neighbourhood keeps the blocks coherent
+      const gridAng = ((Math.floor(a / 6) * 7919 + Math.floor(r / 3) * 104729) % 360) * (Math.PI / 180);
+      for (let k = 0; k < count && boxes < maxBoxes; k++) {
+        const d = d0 + (d1 - d0) * rnd();
+        const t = ((a + rnd()) / az) * Math.PI * 2;
+        const cx = Math.sin(t) * d;
+        const cz = -Math.cos(t) * d;
+        if (waterBodies.some((b) => cx >= b.minX && cx <= b.maxX && cz >= b.minZ && cz <= b.maxZ)) continue;
+        const wM = lotM * (0.42 + 0.38 * rnd());
+        const dM = lotM * (0.42 + 0.38 * rnd());
+        const median = 8 + 20 * bortleN + 10 * density;
+        let hM = median * Math.exp((rnd() - 0.5) * 1.1);
+        // Occasional high-rise only in genuinely metropolitan skies (Bortle 8.5+)
+        if (bortle >= 8.5 && rnd() < 0.02 * density) hM = 60 + rnd() * 120;
+        const s = sceneRadius(d) / d;
+        const rel = (e - obs) - 2 - (d * d) / (2 * 6371000);
+        const baseY = (rel - 1.5) * s;
+        const topY = (rel + hM) * s;
+        const ca = Math.cos(gridAng);
+        const sa = Math.sin(gridAng);
+        const corner = (ux: number, uz: number): [number, number] => [
+          (cx + ux * ca - uz * sa) * s,
+          (cz + ux * sa + uz * ca) * s
+        ];
+        const c4 = [corner(-wM / 2, -dM / 2), corner(wM / 2, -dM / 2), corner(wM / 2, dM / 2), corner(-wM / 2, dM / 2)];
+        const kind = hM >= 26 ? 2 : hM >= 10.5 ? 1 : 0;
+        const sd = (boxes * 7.13) % 9973 + 0.5;
+        const push = (x: number, y: number, z: number, n: [number, number, number], u: number, v: number, roof: number) => {
+          pos.push(x, y, z);
+          nrm.push(n[0], n[1], n[2]);
+          uv.push(u, v);
+          roofs.push(roof);
+          seeds.push(sd);
+          heights.push(hM);
+          kinds.push(kind);
+          scales.push(1 / s);
+        };
+        let perim = 0;
+        for (let i = 0; i < 4; i++) {
+          const [x1, z1] = c4[i];
+          const [x2, z2] = c4[(i + 1) % 4];
+          const lenReal = Math.hypot(x2 - x1, z2 - z1) / s;
+          const ex = x2 - x1;
+          const ez = z2 - z1;
+          const el = Math.hypot(ex, ez) || 1;
+          // outward normal of a CCW-from-above footprint in scene xz
+          let n: [number, number, number] = [ez / el, 0, -ex / el];
+          const mx = (x1 + x2) / 2 - cx * s;
+          const mz = (z1 + z2) / 2 - cz * s;
+          if (n[0] * mx + n[2] * mz < 0) n = [-n[0], 0, -n[2]];
+          const u1 = perim;
+          const u2 = perim + lenReal;
+          perim = u2;
+          push(x1, baseY, z1, n, u1, -1.5, 0);
+          push(x2, baseY, z2, n, u2, -1.5, 0);
+          push(x2, topY, z2, n, u2, hM, 0);
+          push(x1, baseY, z1, n, u1, -1.5, 0);
+          push(x2, topY, z2, n, u2, hM, 0);
+          push(x1, topY, z1, n, u1, hM, 0);
+        }
+        const up: [number, number, number] = [0, 1, 0];
+        push(c4[0][0], topY, c4[0][1], up, 0, hM, 1);
+        push(c4[1][0], topY, c4[1][1], up, 0, hM, 1);
+        push(c4[2][0], topY, c4[2][1], up, 0, hM, 1);
+        push(c4[0][0], topY, c4[0][1], up, 0, hM, 1);
+        push(c4[2][0], topY, c4[2][1], up, 0, hM, 1);
+        push(c4[3][0], topY, c4[3][1], up, 0, hM, 1);
+        boxes++;
+      }
+    }
+  }
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  geo.setAttribute('aUv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setAttribute('aRoof', new THREE.Float32BufferAttribute(roofs, 1));
+  geo.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 1));
+  geo.setAttribute('aHeight', new THREE.Float32BufferAttribute(heights, 1));
+  geo.setAttribute('aKind', new THREE.Float32BufferAttribute(kinds, 1));
+  geo.setAttribute('aDistScale', new THREE.Float32BufferAttribute(scales, 1));
+  return geo;
+}
+
+const EMPTY_WATER: WaterBody[] = [];
+
 export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   lat,
   weather,
@@ -1153,6 +1250,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   terrain,
   buildings,
   roads = [],
+  waterBodies = EMPTY_WATER,
+  plateau = null,
   showBuildings,
   showLabels,
   showConstellations,
@@ -1208,11 +1307,17 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     lastY: 0
   });
 
-  const terrainMeshRef = useRef<THREE.Mesh | null>(null);
   const buildingsMeshRef = useRef<THREE.Mesh | null>(null);
   const roadsMeshRef = useRef<THREE.Mesh | null>(null);
+  const lampsRef = useRef<THREE.Points | null>(null);
+  const plateauMeshRef = useRef<THREE.Mesh | null>(null);
+  /** Rebuilds terrain + water + far skyline meshes (installed by the scene setup effect) */
+  const rebuildLandscapeRef = useRef<(() => void) | null>(null);
+  const landscapeInputsRef = useRef({ terrain, waterBodies, lightPollution, plateauActive: false });
+  const usePlateau = showBuildings && !!plateau;
+  landscapeInputsRef.current = { terrain, waterBodies, lightPollution, plateauActive: usePlateau };
   const hasBuildingsRef = useRef<number>(buildings.length > 0 ? 1 : 0);
-  hasBuildingsRef.current = showBuildings && buildings.length > 0 ? 1 : 0;
+  hasBuildingsRef.current = showBuildings && (buildings.length > 0 || !!plateau) ? 1 : 0;
 
   useEffect(() => {
     if (!cameraTarget) return;
@@ -1225,30 +1330,44 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   }, [cameraTarget]);
 
   useEffect(() => {
-    const mesh = terrainMeshRef.current;
-    if (!mesh) return;
-    const oldGeo = mesh.geometry;
-    mesh.geometry = buildTerrainGeometry(terrain);
-    oldGeo.dispose();
-  }, [terrain]);
+    rebuildLandscapeRef.current?.();
+  }, [terrain, waterBodies, lightPollution.bortle, lightPollution.azimuthGlow]);
 
   useEffect(() => {
     const mesh = buildingsMeshRef.current;
     if (!mesh) return;
     const oldGeo = mesh.geometry;
-    mesh.geometry = buildBuildingsGeometry(buildings);
-    mesh.visible = showBuildings && buildings.length > 0;
+    mesh.geometry = buildBuildingsGeometry(buildings, groundHeightSampler(terrain.grid));
+    mesh.visible = showBuildings && buildings.length > 0 && !usePlateau;
     oldGeo.dispose();
-  }, [buildings, showBuildings]);
+  }, [buildings, showBuildings, usePlateau, terrain]);
 
   useEffect(() => {
-    const mesh = roadsMeshRef.current;
+    const mesh = plateauMeshRef.current;
     if (!mesh) return;
     const oldGeo = mesh.geometry;
-    mesh.geometry = buildRoadsGeometry(roads);
-    mesh.visible = showBuildings && roads.length > 0;
+    mesh.geometry = plateau ? buildPlateauGeometry(plateau, groundHeightSampler(terrain.grid)) : new THREE.BufferGeometry();
+    mesh.visible = usePlateau;
     oldGeo.dispose();
-  }, [roads, showBuildings]);
+  }, [plateau, usePlateau, terrain]);
+
+  useEffect(() => {
+    const ground = groundHeightSampler(terrain.grid);
+    const mesh = roadsMeshRef.current;
+    if (mesh) {
+      const oldGeo = mesh.geometry;
+      mesh.geometry = buildRoadsGeometry(roads, ground);
+      mesh.visible = showBuildings && roads.length > 0;
+      oldGeo.dispose();
+    }
+    const lamps = lampsRef.current;
+    if (lamps) {
+      const oldGeo = lamps.geometry;
+      lamps.geometry = buildStreetLampGeometry(roads, ground);
+      lamps.visible = showBuildings && roads.length > 0;
+      oldGeo.dispose();
+    }
+  }, [roads, showBuildings, terrain]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -1259,7 +1378,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       68,
       container.clientWidth / Math.max(1, container.clientHeight),
       0.5,
-      1600
+      2400
     );
 
     const lowPower = detectLowPowerDevice();
@@ -1300,10 +1419,14 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       side: THREE.BackSide,
       depthWrite: false
     });
+    // Celestial layers are drawn first (negative renderOrder, opaque queue, no depth writes) and
+    // every landscape surface simply paints over them. This lets the 3D terrain extend beyond the
+    // 750 m dome / 680 m star sphere without being hidden behind them.
     const skyDome = new THREE.Mesh(
       lowPower ? new THREE.SphereGeometry(750, 48, 32) : new THREE.SphereGeometry(750, 64, 48),
       skyMat
     );
+    skyDome.renderOrder = -10;
     scene.add(skyDome);
 
     // 2. Starfield
@@ -1324,12 +1447,13 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       vertexShader: STAR_VERTEX_SHADER,
       fragmentShader: STAR_FRAGMENT_SHADER,
       uniforms: starUniforms,
-      transparent: true,
+      transparent: false,
       depthWrite: false,
       blending: THREE.AdditiveBlending
     });
     const starGeo = buildStarfieldGeometry(lowPower ? 3400 : 5600);
     const starPoints = new THREE.Points(starGeo, starMat);
+    starPoints.renderOrder = -9;
 
     // Stars + constellation figures share ONE J2000 celestial group rotated by eqToHorMat4
     const celestialGroup = new THREE.Group();
@@ -1342,18 +1466,22 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         uOpacity: { value: 0 },
         uColor: { value: new THREE.Color(0.55, 0.78, 1.0) }
       },
-      transparent: true,
+      transparent: false,
       depthWrite: false,
       blending: THREE.AdditiveBlending
     });
     const constellationGeo = buildConstellationGeometry();
     const constellationLines = new THREE.LineSegments(constellationGeo, constellationMat);
+    constellationLines.renderOrder = -8;
     celestialGroup.add(constellationLines);
     scene.add(celestialGroup);
 
     // 3. Moon Sprite
     const moonMat = new THREE.ShaderMaterial({
-      transparent: true,
+      transparent: false,
+      blending: THREE.CustomBlending,
+      blendSrc: THREE.SrcAlphaFactor,
+      blendDst: THREE.OneMinusSrcAlphaFactor,
       depthWrite: false,
       uniforms: {
         uPhaseAngle: { value: 180 },
@@ -1387,33 +1515,82 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       `
     });
     const moonMesh = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), moonMat);
+    moonMesh.renderOrder = -7;
     scene.add(moonMesh);
 
-    // 4. Continuous Ground Plane (eliminates empty void beneath buildings/horizon)
-    const groundUniforms = {
-      uFogColor: { value: new THREE.Color(0.015, 0.02, 0.035) },
+    // 4. Shared atmosphere uniforms (aerial perspective, sky ambient, Eye/Photo vision)
+    const atmoUniforms = {
+      uSunDir: { value: new THREE.Vector3(0, 0.2, -1) },
       uMoonDir: { value: new THREE.Vector3(0, 0.5, 1) },
       uMoonIllum: { value: 0.5 },
-      uNight: { value: 0 },
       uBortle: { value: 4 },
-      uHasBuildings: { value: 0 }
+      uLightGlow: { value: sharedLightGlow },
+      uHumidity: { value: 0.5 },
+      uExposureBoost: { value: 0 },
+      uCloudCover: { value: 0 },
+      uVisibilityM: { value: 24000 },
+      uObsElevM: { value: 0 }
     };
-    const groundMat = new THREE.ShaderMaterial({
-      vertexShader: GROUND_VERTEX_SHADER,
-      fragmentShader: GROUND_FRAGMENT_SHADER,
-      uniforms: groundUniforms
-    });
-    const groundGeo = new THREE.CircleGeometry(605, 72);
-    groundGeo.rotateX(-Math.PI / 2);
-    const groundMesh = new THREE.Mesh(groundGeo, groundMat);
-    groundMesh.position.y = -2.0;
-    scene.add(groundMesh);
+    const fogColorU = { value: new THREE.Color(0.015, 0.02, 0.035) };
+    const nightU = { value: 0 };
 
-    // 4b. Real OSM Roads & Streetlight Pools
+    // 4a. Real 3D polar terrain mesh (DEM, 34 km, curvature, sun/moon relief shading)
+    const terrainUniforms = {
+      ...atmoUniforms,
+      uNight: nightU,
+      uHasBuildings: { value: 0 },
+      uSnowLineM: { value: 2600 },
+      uTreeLineM: { value: 2400 }
+    };
+    const terrainMat = new THREE.ShaderMaterial({
+      vertexShader: TERRAIN_VERTEX_SHADER,
+      fragmentShader: TERRAIN_FRAGMENT_SHADER,
+      uniforms: terrainUniforms
+    });
+    const terrainMesh = new THREE.Mesh(new THREE.BufferGeometry(), terrainMat);
+    terrainMesh.frustumCulled = false;
+    scene.add(terrainMesh);
+
+    // 4b. Sea / lake surface with a live mirrored reflection probe
+    const envSize = lowPower ? 128 : 256;
+    const envRT = new THREE.WebGLCubeRenderTarget(envSize, {
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      magFilter: THREE.LinearFilter
+    });
+    const envCam = new THREE.CubeCamera(0.5, 2400, envRT);
+    scene.add(envCam);
+    let envFace = 0;
+    let envReady = false;
+    const waterUniforms = {
+      ...atmoUniforms,
+      uEnvMap: { value: envRT.texture },
+      uHasEnv: { value: 0 },
+      uTime: { value: 0 },
+      uWind: { value: 0.2 },
+      uWindDir: { value: new THREE.Vector2(0.8, 0.6) },
+      uNight: nightU,
+      uEnvMaxLod: { value: Math.log2(envSize) - 1 }
+    };
+    const waterMat = new THREE.ShaderMaterial({
+      vertexShader: WATER_VERTEX_SHADER,
+      fragmentShader: WATER_FRAGMENT_SHADER,
+      uniforms: waterUniforms,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2
+    });
+    const waterMesh = new THREE.Mesh(new THREE.BufferGeometry(), waterMat);
+    waterMesh.frustumCulled = false;
+    waterMesh.visible = false;
+    scene.add(waterMesh);
+    let waterProbeY = -2.3;
+
+    // 4c. Real OSM Roads & Streetlight Pools
     const roadUniforms = {
-      uFogColor: { value: new THREE.Color(0.015, 0.02, 0.035) },
-      uNight: { value: 0 },
-      uBortle: { value: 4 }
+      ...atmoUniforms,
+      uFogColor: fogColorU,
+      uNight: nightU
     };
     const roadsMat = new THREE.ShaderMaterial({
       vertexShader: ROAD_VERTEX_SHADER,
@@ -1423,37 +1600,38 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1
     });
-    const roadsMesh = new THREE.Mesh(buildRoadsGeometry(roads), roadsMat);
+    const initialGround = groundHeightSampler(landscapeInputsRef.current.terrain.grid);
+    const roadsMesh = new THREE.Mesh(buildRoadsGeometry(roads, initialGround), roadsMat);
     roadsMesh.visible = showBuildings && roads.length > 0;
     roadsMeshRef.current = roadsMesh;
     scene.add(roadsMesh);
 
-    // 4c. Terrain Horizon Ring (shaded ridge + valley mist)
-    const terrainUniforms = {
-      uBaseColor: { value: new THREE.Color(0.008, 0.012, 0.022) },
-      uFogColor: { value: new THREE.Color(0.015, 0.02, 0.035) },
-      uNight: { value: 0 }
+    const lampUniforms = {
+      uNight: nightU,
+      uPixelRatio: { value: pixelRatio },
+      uExposureBoost: atmoUniforms.uExposureBoost
     };
-    const terrainMat = new THREE.ShaderMaterial({
-      vertexShader: TERRAIN_VERTEX_SHADER,
-      fragmentShader: TERRAIN_FRAGMENT_SHADER,
-      uniforms: terrainUniforms,
-      side: THREE.DoubleSide
+    const lampMat = new THREE.ShaderMaterial({
+      vertexShader: STREET_LAMP_VERTEX_SHADER,
+      fragmentShader: STREET_LAMP_FRAGMENT_SHADER,
+      uniforms: lampUniforms,
+      transparent: false,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
     });
-    const terrainMesh = new THREE.Mesh(buildTerrainGeometry(propsRef.current.terrain), terrainMat);
-    terrainMeshRef.current = terrainMesh;
-    scene.add(terrainMesh);
+    const lampPoints = new THREE.Points(buildStreetLampGeometry(roads, initialGround), lampMat);
+    lampPoints.renderOrder = 5;
+    lampPoints.visible = showBuildings && roads.length > 0;
+    lampsRef.current = lampPoints;
+    scene.add(lampPoints);
 
-    // 5. 3D Building & Structure Silhouettes (architectural archetypes, pitched/mech roofs, AO, ACES)
+    // 5. 3D Building & Structure Silhouettes (OSM / PLATEAU / far skyline share one relighting shader)
     const buildingUniforms = {
+      ...atmoUniforms,
       uBaseColor: { value: new THREE.Color(0.018, 0.022, 0.032) },
-      uFogColor: { value: new THREE.Color(0.015, 0.02, 0.035) },
+      uFogColor: fogColorU,
       uRimColor: { value: new THREE.Color(0.04, 0.06, 0.11) },
-      uSunDir: { value: new THREE.Vector3(0, 0.2, -1) },
-      uMoonDir: { value: new THREE.Vector3(0, 0.5, 1) },
-      uMoonIllum: { value: 0.5 },
-      uNight: { value: 0 },
-      uBortle: { value: 4 }
+      uNight: nightU
     };
     const buildingsMat = new THREE.ShaderMaterial({
       vertexShader: BUILDING_VERTEX_SHADER,
@@ -1461,10 +1639,60 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       uniforms: buildingUniforms,
       side: THREE.DoubleSide
     });
-    const buildingsMesh = new THREE.Mesh(buildBuildingsGeometry(buildings), buildingsMat);
-    buildingsMesh.visible = showBuildings && buildings.length > 0;
+    const buildingsMesh = new THREE.Mesh(buildBuildingsGeometry(buildings, initialGround), buildingsMat);
+    buildingsMesh.visible = showBuildings && buildings.length > 0 && !landscapeInputsRef.current.plateauActive;
     buildingsMeshRef.current = buildingsMesh;
     scene.add(buildingsMesh);
+
+    const plateauMesh = new THREE.Mesh(
+      plateau ? buildPlateauGeometry(plateau, initialGround) : new THREE.BufferGeometry(),
+      buildingsMat
+    );
+    plateauMesh.visible = landscapeInputsRef.current.plateauActive;
+    plateauMeshRef.current = plateauMesh;
+    scene.add(plateauMesh);
+
+    const skylineMat = new THREE.ShaderMaterial({
+      vertexShader: BUILDING_VERTEX_SHADER,
+      fragmentShader: BUILDING_FRAGMENT_SHADER,
+      uniforms: buildingUniforms,
+      defines: { FAR_SKYLINE: 1 }
+    });
+    const skylineMesh = new THREE.Mesh(new THREE.BufferGeometry(), skylineMat);
+    skylineMesh.frustumCulled = false;
+    scene.add(skylineMesh);
+
+    const rebuildLandscape = () => {
+      const { terrain: terr, waterBodies: wb, lightPollution: lp } = landscapeInputsRef.current;
+      const grid = terr.grid;
+      if (!grid) return;
+      const land = buildLandscapeGeometry(grid, wb, { lowPower });
+      terrainMesh.geometry.dispose();
+      terrainMesh.geometry = land.terrain;
+      waterMesh.geometry.dispose();
+      waterMesh.geometry = land.water ?? new THREE.BufferGeometry();
+      waterMesh.visible = !!land.water;
+      waterProbeY = land.waterProbeY;
+      envReady = false;
+      waterUniforms.uHasEnv.value = 0;
+      atmoUniforms.uObsElevM.value = grid.demObserverElevM;
+      skylineMesh.geometry.dispose();
+      skylineMesh.geometry = buildFarSkylineGeometry(terr, lp.azimuthGlow, lp.bortle, wb, lowPower);
+    };
+    rebuildLandscapeRef.current = rebuildLandscape;
+    rebuildLandscape();
+    if (import.meta.env.DEV) {
+      (window as unknown as Record<string, unknown>).__yozoradarScene = {
+        scene,
+        terrainMesh,
+        waterMesh,
+        skylineMesh,
+        plateauMesh,
+        buildingsMesh,
+        camState: camStateRef.current,
+        propsRef
+      };
+    }
 
     // Pointer / wheel handlers
     const dom = renderer.domElement;
@@ -1651,11 +1879,6 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       const dayFog = THREE.MathUtils.clamp((curCel.sun.altitudeDeg + 2) / 14, 0, 1);
       const twilightFog = Math.exp(-Math.pow((curCel.sun.altitudeDeg + 3) / 6, 2));
 
-      terrainUniforms.uBaseColor.value.setRGB(
-        0.004 + ambientTint * 0.045,
-        0.006 + ambientTint * 0.058,
-        0.011 + ambientTint * 0.088
-      );
       buildingUniforms.uBaseColor.value.setRGB(
         0.014 + lpTint * 0.008 * nightness + ambientTint * 0.085,
         0.016 + lpTint * 0.007 * nightness + ambientTint * 0.092,
@@ -1671,25 +1894,58 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         0.048 + lpTint * 0.025 * nightness + twilightFog * 0.12 + dayFog * 0.14,
         0.085 + lpTint * 0.02 * nightness + twilightFog * 0.10 + dayFog * 0.16
       );
-      buildingUniforms.uSunDir.value.set(sx, sy, sz);
-      buildingUniforms.uMoonDir.value.set(mx, my, mz);
-      buildingUniforms.uMoonIllum.value = curCel.moon.illumination;
-      buildingUniforms.uNight.value = nightness;
-      buildingUniforms.uBortle.value = curLP.bortle;
+      // Shared atmosphere state for terrain / water / roads / buildings
+      atmoUniforms.uSunDir.value.set(sx, sy, sz);
+      atmoUniforms.uMoonDir.value.set(mx, my, mz);
+      atmoUniforms.uMoonIllum.value = curCel.moon.illumination;
+      atmoUniforms.uBortle.value = curLP.bortle;
+      atmoUniforms.uHumidity.value = curW.humidity / 100;
+      atmoUniforms.uExposureBoost.value = exposureBoost;
+      atmoUniforms.uCloudCover.value = cloudBlock * 0.9;
+      atmoUniforms.uVisibilityM.value = curW.visibilityMeters > 0 ? curW.visibilityMeters : 24000;
+      nightU.value = nightness;
+      terrainUniforms.uHasBuildings.value = hasBuildingsRef.current;
+      if (frameCount % 120 === 0) {
+        const lines = snowAndTreeLine(curLat, curCel.timestampMs);
+        terrainUniforms.uSnowLineM.value = lines.snowLineM;
+        terrainUniforms.uTreeLineM.value = lines.treeLineM;
+      }
+      waterUniforms.uTime.value = elapsed;
+      waterUniforms.uWind.value = THREE.MathUtils.clamp(curW.windSpeedKmh / 38, 0, 1);
 
-      groundUniforms.uFogColor.value.copy(buildingUniforms.uFogColor.value);
-      groundUniforms.uMoonDir.value.set(mx, my, mz);
-      groundUniforms.uMoonIllum.value = curCel.moon.illumination;
-      groundUniforms.uNight.value = nightness;
-      groundUniforms.uBortle.value = curLP.bortle;
-      groundUniforms.uHasBuildings.value = hasBuildingsRef.current;
-
-      roadUniforms.uFogColor.value.copy(buildingUniforms.uFogColor.value);
-      roadUniforms.uNight.value = nightness;
-      roadUniforms.uBortle.value = curLP.bortle;
-
-      terrainUniforms.uFogColor.value.copy(buildingUniforms.uFogColor.value);
-      terrainUniforms.uNight.value = nightness;
+      // Mirrored reflection probe: the cube camera sits at the eye's mirror image below the
+      // nearest water surface, so lakes reflect the real sky, ridgelines, moon and city lights.
+      if (waterMesh.visible) {
+        const facesPerFrame = lowPower ? 1 : 2;
+        envCam.position.set(0, 2 * waterProbeY, 0);
+        envCam.updateMatrixWorld(true);
+        if (envCam.coordinateSystem !== renderer.coordinateSystem) {
+          envCam.coordinateSystem = renderer.coordinateSystem;
+          envCam.updateCoordinateSystem();
+        }
+        const prevTarget = renderer.getRenderTarget();
+        const prevPixelRatio = starUniforms.uPixelRatio.value;
+        starUniforms.uPixelRatio.value = 0.45;
+        lampUniforms.uPixelRatio.value = 0.45;
+        waterMesh.visible = false;
+        for (let f = 0; f < facesPerFrame; f++) {
+          const last = envFace === 5;
+          envRT.texture.generateMipmaps = last;
+          renderer.setRenderTarget(envRT, envFace);
+          renderer.render(scene, envCam.children[envFace] as THREE.Camera);
+          if (last) {
+            envReady = true;
+            waterUniforms.uHasEnv.value = 1;
+          }
+          envFace = (envFace + 1) % 6;
+        }
+        waterMesh.visible = true;
+        envRT.texture.generateMipmaps = true;
+        starUniforms.uPixelRatio.value = prevPixelRatio;
+        lampUniforms.uPixelRatio.value = pixelRatio;
+        renderer.setRenderTarget(prevTarget);
+        if (!envReady) waterUniforms.uHasEnv.value = 0;
+      }
 
       // Constellation figures fade in with astronomical darkness (brighter in Photo mode)
       const constDark = THREE.MathUtils.clamp((-curCel.sun.altitudeDeg - 3) / 9, 0, 1);
@@ -1830,6 +2086,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       dom.removeEventListener('pointerup', onPointerUp);
       dom.removeEventListener('pointercancel', onPointerUp);
       dom.removeEventListener('wheel', onWheel);
+      // Render targets must be released while the renderer's GL state still exists
+      envRT.dispose();
       renderer.dispose();
       skyMat.dispose();
       starMat.dispose();
@@ -1837,14 +2095,20 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       constellationMat.dispose();
       constellationGeo.dispose();
       moonMat.dispose();
-      groundMat.dispose();
-      groundGeo.dispose();
       roadsMat.dispose();
       roadsMesh.geometry.dispose();
+      lampMat.dispose();
+      lampPoints.geometry.dispose();
       terrainMat.dispose();
       terrainMesh.geometry.dispose();
+      waterMat.dispose();
+      waterMesh.geometry.dispose();
       buildingsMat.dispose();
       buildingsMesh.geometry.dispose();
+      plateauMesh.geometry.dispose();
+      skylineMat.dispose();
+      skylineMesh.geometry.dispose();
+      rebuildLandscapeRef.current = null;
       if (dom.parentNode === container) {
         container.removeChild(dom);
       }

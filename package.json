@@ -12,7 +12,8 @@
     "verify:light": "node scripts/verify-light-grid.mjs",
     "verify:artifacts": "node scripts/verify-artifacts.mjs",
     "verify": "npm run build && npm run verify:artifacts && npm run verify:basis && npm run verify:light",
-    "build:light-grid": "node scripts/build-light-grid.mjs"
+    "build:light-grid": "node scripts/build-light-grid.mjs",
+    "build:plateau-index": "node scripts/build-plateau-index.mjs"
   },
   "dependencies": {
     "astronomy-engine": "^2.1.19",

@@ -54,11 +54,32 @@ export interface LightPollutionEstimate {
   artificialRatio?: number;
 }
 
+/**
+ * Polar (concentric) DEM grid around the observer for the real 3D terrain mesh.
+ * Vertex (ring r, azimuth a) lives at index r * azimuths + a; azimuth 0 = North, clockwise.
+ */
+export interface TerrainGrid {
+  azimuths: number;
+  rings: number;
+  /** Real ground distance of each ring from the observer (m); ring 0 = 0 m */
+  ringDistM: Float32Array;
+  /** DEM elevation (m above sea level), peak-preserving filtered for far rings */
+  elevM: Float32Array;
+  /** Unit surface normal per vertex in scene axes (x = East, y = Up, z = South) */
+  normals: Float32Array;
+  /** 0..1 open-ocean fraction (DEM <= 0.5 m connected to real bathymetry) */
+  seaMask: Float32Array;
+  /** DEM elevation directly under the observer (m), independent of any manual override */
+  demObserverElevM: number;
+}
+
 export interface TerrainProfile {
   observerElevationM: number;
   horizonAnglesRad: Float32Array; // 120 azimuth bins (0..360 deg), elevation angle in radians
   maxPeakDeg: number;
   source: 'aws-terrarium' | 'flat-fallback';
+  /** Polar 3D terrain grid (absent only for legacy callers) */
+  grid?: TerrainGrid;
 }
 
 export interface CelestialBodyPos {

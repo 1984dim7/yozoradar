@@ -176,7 +176,7 @@ async function fetchOverpassHedged(query: string): Promise<{ elements?: unknown[
       clearTimeout(timer);
     }
   };
-  const primary = attempt(OVERPASS_ENDPOINTS[0], null, 12000).catch((e) => {
+  const primary = attempt(OVERPASS_ENDPOINTS[0], null, 20000).catch((e) => {
     primaryFailed();
     throw e;
   });
@@ -184,7 +184,7 @@ async function fetchOverpassHedged(query: string): Promise<{ elements?: unknown[
   const hedge = attempt(
     OVERPASS_ENDPOINTS[1],
     Promise.race([new Promise((r) => setTimeout(r, HEDGE_DELAY_MS)), primaryFailure]),
-    22000
+    30000
   );
   try {
     const data = await Promise.any([primary, hedge]);
@@ -279,8 +279,15 @@ async function fetchNearbyBuildingsUncached(
       const cz = sumZ / polygonLocalXZ.length;
       const dist2 = cx * cx + cz * cz;
 
-      // Skip buildings right on top of the camera origin (< 8m)
+      // Skip buildings right on top of the camera origin (< 8m) or whose footprint contains it
       if (dist2 < 64) continue;
+      let inside = false;
+      for (let i = 0, j = polygonLocalXZ.length - 1; i < polygonLocalXZ.length; j = i++) {
+        const [xi, zi] = polygonLocalXZ[i];
+        const [xj, zj] = polygonLocalXZ[j];
+        if (zi > 0 !== zj > 0 && 0 < ((xj - xi) * (0 - zi)) / (zj - zi) + xi) inside = !inside;
+      }
+      if (inside) continue;
 
       const heightM = parseHeightMeters(way.tags);
       const { kind, roofShape, levels } = classifyBuilding(way.tags, heightM, polygonLocalXZ.length);
@@ -334,5 +341,131 @@ async function fetchNearbyBuildingsUncached(
     return result;
   } catch {
     return { buildings: [], roads: [], source: 'none' };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inland water (lakes, reservoirs, ponds, river areas) for the 3D water surface.
+// The ocean comes from the DEM (terrain.ts); OSM supplies what the DEM cannot tell apart.
+// ---------------------------------------------------------------------------------------------
+
+export interface WaterBody {
+  id: number;
+  /** Closed or partial rings in local metres [xEast, zSouth]; even-odd fill over all rings */
+  rings: Array<Array<[number, number]>>;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  areaM2: number;
+}
+
+export interface WaterFetchResult {
+  bodies: WaterBody[];
+  source: 'overpass' | 'none';
+}
+
+interface OverpassGeomPoint {
+  lat: number;
+  lon: number;
+}
+
+interface OverpassGeomElement {
+  type: 'way' | 'relation';
+  id: number;
+  tags?: Record<string, string>;
+  geometry?: Array<OverpassGeomPoint | null>;
+  members?: Array<{ type: string; role?: string; geometry?: Array<OverpassGeomPoint | null> }>;
+}
+
+const waterCache = new Map<string, WaterFetchResult>();
+const waterInflight = new Map<string, Promise<WaterFetchResult>>();
+
+/** Even-odd point-in-polygon over every ring of a water body (rings may be unjoined segments). */
+export function pointInWater(body: WaterBody, x: number, z: number): boolean {
+  if (x < body.minX || x > body.maxX || z < body.minZ || z > body.maxZ) return false;
+  let inside = false;
+  for (const ring of body.rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, zi] = ring[i];
+      const [xj, zj] = ring[j];
+      if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+    }
+  }
+  return inside;
+}
+
+export async function fetchNearbyWater(lat: number, lon: number, radiusM = 6000): Promise<WaterFetchResult> {
+  const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+  const cached = waterCache.get(key);
+  if (cached) return cached;
+  const inflight = waterInflight.get(key);
+  if (inflight) return inflight;
+  const request = fetchNearbyWaterUncached(lat, lon, radiusM).then((res) => {
+    if (res.source === 'overpass') waterCache.set(key, res);
+    return res;
+  });
+  waterInflight.set(key, request);
+  try {
+    return await request;
+  } finally {
+    waterInflight.delete(key);
+  }
+}
+
+async function fetchNearbyWaterUncached(lat: number, lon: number, radiusM: number): Promise<WaterFetchResult> {
+  const c = `${lat.toFixed(5)},${lon.toFixed(5)}`;
+  const query = `[out:json][timeout:12];(way["natural"="water"](around:${radiusM},${c});relation["natural"="water"](around:${radiusM},${c});way["landuse"="reservoir"](around:${radiusM},${c}););out geom qt;`;
+  try {
+    const data = await fetchOverpassHedged(query);
+    const elements = (data.elements ?? []) as OverpassGeomElement[];
+    const metersPerDegLon = 111320 * Math.cos(lat * DEG2RAD);
+    const metersPerDegLat = 110540;
+    const toLocal = (pts: Array<OverpassGeomPoint | null> | undefined): Array<[number, number]> =>
+      (pts ?? [])
+        .filter((p): p is OverpassGeomPoint => !!p)
+        .map((p) => [(p.lon - lon) * metersPerDegLon, -(p.lat - lat) * metersPerDegLat]);
+
+    const bodies: WaterBody[] = [];
+    for (const el of elements) {
+      const rings: Array<Array<[number, number]>> = [];
+      if (el.type === 'way') {
+        const ring = toLocal(el.geometry);
+        if (ring.length >= 4) rings.push(ring);
+      } else if (el.type === 'relation') {
+        for (const m of el.members ?? []) {
+          if (m.type !== 'way' || (m.role !== 'outer' && m.role !== 'inner' && m.role !== '')) continue;
+          const ring = toLocal(m.geometry);
+          if (ring.length >= 2) rings.push(ring);
+        }
+      }
+      if (rings.length === 0) continue;
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const ring of rings) {
+        for (const [x, z] of ring) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+        }
+      }
+      let areaM2 = (maxX - minX) * (maxZ - minZ);
+      if (el.type === 'way') {
+        let s = 0;
+        const ring = rings[0];
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) s += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+        areaM2 = Math.abs(s) * 0.5;
+      }
+      // Ignore garden ponds / fountains: they would only flicker between grid vertices
+      if (areaM2 < 1500) continue;
+      bodies.push({ id: el.id, rings, minX, maxX, minZ, maxZ, areaM2 });
+    }
+    bodies.sort((a, b) => b.areaM2 - a.areaM2);
+    return { bodies: bodies.slice(0, 60), source: 'overpass' };
+  } catch {
+    return { bodies: [], source: 'none' };
   }
 }

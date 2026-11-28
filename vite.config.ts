@@ -13,6 +13,9 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
+          // GLTF/Draco loaders are only pulled in lazily for PLATEAU 3D Tiles — keep them out of the
+          // eagerly loaded three.js chunk
+          if (id.includes('/three/examples/')) return 'vendor-three-extras';
           if (id.includes('/three/')) return 'vendor-three';
           if (id.includes('/maplibre-gl/')) return 'vendor-maplibre';
           if (id.includes('/astronomy-engine/')) return 'vendor-astronomy';

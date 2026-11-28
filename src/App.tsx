@@ -36,9 +36,12 @@ import { computeCelestialSnapshot } from './lib/astronomy';
 import {
   computeBuildingHorizon,
   fetchNearbyBuildings,
+  fetchNearbyWater,
   type BuildingFootprint,
-  type RoadSegment
+  type RoadSegment,
+  type WaterBody
 } from './lib/buildings';
+import { isInJapan, loadPlateauBuildings, type PlateauMeshData, type PlateauStatus } from './lib/plateau';
 import { getLoadedCloudCalibration, loadCloudCalibration } from './lib/cloudCalibration';
 import { loadLightGrid } from './lib/lightGrid';
 import { estimateLightPollution } from './lib/lightPollution';
@@ -92,6 +95,10 @@ export default function App() {
   const [terrain, setTerrain] = useState<TerrainProfile>(() => createFlatTerrain(980));
   const [buildings, setBuildings] = useState<BuildingFootprint[]>([]);
   const [roads, setRoads] = useState<RoadSegment[]>([]);
+  const [waterBodies, setWaterBodies] = useState<WaterBody[]>([]);
+  const [plateau, setPlateau] = useState<PlateauMeshData | null>(null);
+  const [plateauStatus, setPlateauStatus] = useState<PlateauStatus>({ state: 'idle' });
+  const [plateauEnabled, setPlateauEnabled] = useState(true);
   const [loadingData, setLoadingData] = useState(true);
 
   const [currentMs, setCurrentMs] = useState<number>(() => Date.now());
@@ -192,6 +199,7 @@ export default function App() {
     setLoadingData(true);
     setBuildings([]);
     setRoads([]);
+    setWaterBodies([]);
     Promise.all([
       fetchWeatherForecast(location.lat, location.lon),
       fetchTerrainProfile(location.lat, location.lon)
@@ -205,16 +213,63 @@ export default function App() {
       setTerrain(finalTerr);
       setLoadingData(false);
     });
-    fetchNearbyBuildings(location.lat, location.lon).then((bldg) => {
-      if (active) {
-        setBuildings(bldg.buildings);
-        setRoads(bldg.roads);
-      }
-    });
+    fetchNearbyBuildings(location.lat, location.lon)
+      .then((bldg) => {
+        if (active) {
+          setBuildings(bldg.buildings);
+          setRoads(bldg.roads);
+        }
+      })
+      // Lakes / reservoirs / river areas for the 3D water surface (ocean comes from the DEM).
+      // Sequential on purpose: public Overpass allows ~2 concurrent slots per client.
+      .then(() => (active ? fetchNearbyWater(location.lat, location.lon) : null))
+      .then((w) => {
+        if (active && w) setWaterBodies(w.bodies);
+      });
     return () => {
       active = false;
     };
   }, [location]);
+
+  // Dev-only hook for visual QA (stripped from production builds)
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    (window as unknown as Record<string, unknown>).__yozoradarApp = { setLocation, setCurrentMs, setViewMode };
+  }, []);
+
+  // PLATEAU 3D Tiles (Japan): auto-replaces OSM extrusions when coverage loads, else OSM stays
+  useEffect(() => {
+    setPlateau(null);
+    if (!plateauEnabled || !isInJapan(location.lat, location.lon)) {
+      setPlateauStatus({ state: isInJapan(location.lat, location.lon) ? 'idle' : 'unavailable' });
+      return;
+    }
+    const ctrl = new AbortController();
+    const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+    const lowPower = coarse || (navigator.hardwareConcurrency ?? 8) <= 4;
+    setPlateauStatus({ state: 'loading', areaName: '', progress: 0 });
+    loadPlateauBuildings(location.lat, location.lon, {
+      radiusM: lowPower ? 380 : 560,
+      maxVertices: lowPower ? 260_000 : 900_000,
+      signal: ctrl.signal,
+      onProgress: (st) => {
+        if (!ctrl.signal.aborted) setPlateauStatus(st);
+      }
+    })
+      .then((data) => {
+        if (ctrl.signal.aborted) return;
+        setPlateau(data);
+        setPlateauStatus(
+          data
+            ? { state: 'ready', areaName: data.areaName, buildingCount: data.buildingCount, lod: data.lod }
+            : { state: 'unavailable' }
+        );
+      })
+      .catch((e: unknown) => {
+        if (!ctrl.signal.aborted) setPlateauStatus({ state: 'error', message: String(e) });
+      });
+    return () => ctrl.abort();
+  }, [location.lat, location.lon, plateauEnabled]);
 
   // Timelapse loop
   useEffect(() => {
@@ -301,10 +356,11 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [forecast, location.lat, location.lon, terrain.observerElevationM, lightPollution.bortle, cloudCalReady]);
 
-  const buildingHorizon = useMemo(
-    () => (showBuildings && buildings.length > 0 ? computeBuildingHorizon(buildings) : null),
-    [buildings, showBuildings]
-  );
+  const buildingHorizon = useMemo(() => {
+    if (!showBuildings) return null;
+    if (plateau) return plateau.horizonDeg;
+    return buildings.length > 0 ? computeBuildingHorizon(buildings) : null;
+  }, [buildings, showBuildings, plateau]);
   const horizonFn = useMemo(() => makeHorizonFn(terrain, buildingHorizon), [terrain, buildingHorizon]);
 
   const targetMarker: TargetMarker | null = useMemo(() => {
@@ -848,6 +904,8 @@ export default function App() {
         terrain={terrain}
         buildings={buildings}
         roads={roads}
+        waterBodies={waterBodies}
+        plateau={plateauEnabled ? plateau : null}
         showBuildings={showBuildings}
         showLabels={showLabels}
         showConstellations={showConstellations}
@@ -1035,10 +1093,42 @@ export default function App() {
                     >
                       <span className="flex items-center gap-2">
                         <Building2 className="w-3.5 h-3.5 text-amber-300" />
-                        3D Buildings{buildings.length > 0 ? ` (${buildings.length})` : ''}
+                        3D Buildings
+                        {plateau && plateauEnabled
+                          ? ` (${plateau.buildingCount})`
+                          : buildings.length > 0
+                            ? ` (${buildings.length})`
+                            : ''}
                       </span>
                       <kbd className="text-[10px] font-mono-num text-slate-400">B</kbd>
                     </button>
+
+                    {isInJapan(location.lat, location.lon) && (
+                      <button
+                        type="button"
+                        onClick={() => setPlateauEnabled((v) => !v)}
+                        title="国土交通省 PLATEAU の実測 3D 都市モデル（出典: 国土交通省 Project PLATEAU）"
+                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs border transition ${
+                          plateauEnabled
+                            ? 'bg-amber-400/12 border-amber-400/35 text-slate-100'
+                            : 'bg-[#060912]/45 border-slate-400/15 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <Building2 className="w-3.5 h-3.5 text-orange-300" />
+                          PLATEAU 3D
+                        </span>
+                        <span className="text-[10px] font-mono-num text-slate-400">
+                          {!plateauEnabled
+                            ? 'OFF'
+                            : plateauStatus.state === 'loading'
+                              ? `${Math.round(plateauStatus.progress * 100)}%`
+                              : plateauStatus.state === 'ready'
+                                ? `LOD${plateauStatus.lod}`
+                                : 'OSM'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
