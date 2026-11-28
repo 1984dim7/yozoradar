@@ -6,3 +6,6 @@ dist/
 .env.local
 *.swp
 *.swo
+ml-worker/data/
+ml-worker/logs/
+ml-worker/output/

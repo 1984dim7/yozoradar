@@ -1,7 +1,8 @@
-# Prestar — Open Agentic Web Challenge Submission Guide
+# Yozoradar — Open Agentic Web Challenge Submission Guide
 
 **Target Hackathon:** Open Agentic Web Challenge (Devpost)  
 **Submission Deadline:** January 11, 2027 (8:00 AM PT / January 12, 01:00 JST)
+**Public URL:** `https://dim7.jp/yozoradar/`
 
 ---
 
@@ -27,7 +28,7 @@
 Stargazers, astrophotographers, and sunset chasers currently have to mentally stitch together five disconnected apps before every trip: cloud-layer maps, light pollution atlases, planetarium software, terrain horizon tools, and street maps. We asked: what if any coordinate on Earth could be simulated in 3D in real time—with an Open Agentic Web concierge that reasons across weather, ephemeris, and terrain and steers the sky viewport for you?
 
 ### What it does
-Prestar turns any latitude and longitude on Earth into an interactive 360° 3D sky observatory directly in the browser:
+Yozoradar turns any latitude and longitude on Earth into an interactive 360° 3D sky observatory directly in the browser:
 - **Real-Time GLSL Atmospheric Sky & 3-Layer Clouds**: Renders Rayleigh/Mie twilight scattering, Sun/Moon halos, and procedural high cirrus, mid altocumulus, and low stratus driven by 72-hour Open-Meteo hourly forecasts.
 - **Exact Celestial & Milky Way Synchronization**: Uses `astronomy-engine` and an exact J2000 equatorial-to-horizontal basis to align 5,700+ stars, planets, Moon phase, and a multi-scale Great Rift Milky Way with zero drift.
 - **Physical Moonlight & Urban Light Dome Extinction**: Models non-linear lunar glare and directional city light-pollution domes (e.g., Tokyo/Kanto east of Mt. Fuji) that wash out low-altitude stars locally.
@@ -71,8 +72,8 @@ Prestar turns any latitude and longitude on Earth into an interactive 360° 3D s
 ## 4. Publishing to GitHub Pages (When Ready)
 
 ```bash
-# 1. Create a public GitHub repo (e.g. Prestar) and push main:
-gh repo create Prestar --public --source=. --remote=origin --push
+# 1. Create a public GitHub repo (yozoradar) and push main:
+gh repo create yozoradar --public --source=. --remote=origin --push
 
 # 2. In GitHub repo Settings -> Pages -> Source: select "GitHub Actions"
 # The included .github/workflows/deploy.yml will build & publish automatically.
@@ -80,6 +81,6 @@ gh repo create Prestar --public --source=. --remote=origin --push
 
 After deployment, verify CORS and public artifacts:
 ```bash
-curl -sI https://1984dim7.github.io/Prestar/agent-manifest.json
-curl -s https://1984dim7.github.io/Prestar/.well-known/agent-card.json
+curl -sI https://dim7.jp/yozoradar/agent-manifest.json
+curl -s https://dim7.jp/yozoradar/.well-known/agent-card.json
 ```

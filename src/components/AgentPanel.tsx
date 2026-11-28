@@ -30,6 +30,7 @@ interface ChatItem {
 interface AgentPanelProps {
   open: boolean;
   onClose: () => void;
+  telemetryOpen?: boolean;
   manifest: AgentManifest | null;
   network: AgentNetworkSpec | null;
   byok: ByokProfile;
@@ -41,6 +42,7 @@ interface AgentPanelProps {
 export const AgentPanel: React.FC<AgentPanelProps> = ({
   open,
   onClose,
+  telemetryOpen = false,
   manifest,
   network,
   byok,
@@ -160,7 +162,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   return (
     <aside
       aria-label="Open Agentic Web Assistant"
-      className="fixed top-16 right-4 md:right-[320px] z-30 w-[380px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-11rem)] flex flex-col rounded-2xl obs-glass-strong overflow-hidden"
+      className={`fixed z-30 w-[380px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-11rem)] flex flex-col rounded-2xl obs-glass-strong overflow-hidden transition-all ${
+        telemetryOpen ? 'top-16 right-4 md:right-[316px]' : 'top-[108px] right-4'
+      }`}
     >
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-slate-400/15">

@@ -3,13 +3,14 @@ import {
   Bot,
   Building2,
   Camera,
+  ChevronDown,
   Clapperboard,
   Eye,
-  EyeOff,
   HelpCircle,
   MapPin,
   Orbit,
-  RotateCw
+  RotateCw,
+  SlidersHorizontal
 } from 'lucide-react';
 import {
   BrowserAgentRuntime,
@@ -92,7 +93,10 @@ export default function App() {
   const [showBuildings, setShowBuildings] = useState(true);
   const [viewMode, setViewMode] = useState<'eye' | 'photo'>('eye');
   const [locationOpen, setLocationOpen] = useState(false);
+  const [displayOpen, setDisplayOpen] = useState(false);
+  const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
+  const displayMenuRef = useRef<HTMLDivElement | null>(null);
   const [cameraTarget, setCameraTarget] = useState<CameraTarget | null>(null);
   const [showConstellations, setShowConstellations] = useState(true);
   const [cinema, setCinema] = useState(false);
@@ -106,6 +110,25 @@ export default function App() {
   const [peers, setPeers] = useState<PeerLink[]>([]);
   const [consentRequest, setConsentRequest] = useState<PeerConsentRequest | null>(null);
   const consentResolverRef = useRef<((allow: boolean) => void) | null>(null);
+
+  // Close Display popover on outside click or Escape
+  useEffect(() => {
+    if (!displayOpen) return;
+    const onPointer = (e: PointerEvent) => {
+      if (displayMenuRef.current && !displayMenuRef.current.contains(e.target as Node)) {
+        setDisplayOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDisplayOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointer);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [displayOpen]);
 
   // Open Agentic Web state
   const [manifest, setManifest] = useState<AgentManifest | null>(null);
@@ -734,7 +757,7 @@ export default function App() {
           {
             name: 'sky_concierge',
             instructions:
-              'You are the Sky Concierge for Prestar. Use get_sky_report, find_best_window, set_location, set_time, and set_camera_view.',
+              'You are the Sky Concierge for Yozoradar. Use get_sky_report, find_best_window, set_location, set_time, and set_camera_view.',
             tools: ['get_sky_report', 'set_location', 'set_time', 'set_camera_view', 'find_best_window']
           }
         ]
@@ -833,146 +856,229 @@ export default function App() {
         Syncing sky · {location.name}
       </div>
 
-      {/* Top bar: brand + observatory controls (left, wraps) · help + agent (right) */}
+      {/* Top bar: minimal single-row observatory controls */}
       <div
-        className={`fixed top-3 left-3 right-3 md:left-4 md:right-4 z-20 flex flex-wrap md:flex-nowrap items-start gap-1.5 sm:gap-2 transition-all duration-500 ${
+        className={`fixed top-3 left-3 right-3 md:left-4 md:right-4 z-20 flex items-center justify-between gap-2 transition-all duration-500 ${
           hudHidden ? 'opacity-0 -translate-y-3 pointer-events-none' : 'opacity-100'
         }`}
       >
-        <header className="contents">
-          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 order-1">
-            <div className="flex items-center gap-2.5 px-3 py-2 rounded-2xl obs-glass min-w-0 max-w-[60vw] sm:max-w-none">
-              <div className="w-2 h-2 shrink-0 rounded-full bg-cyan-300 shadow-[0_0_8px_#67e8f9]" />
-              <div className="min-w-0">
+        <header className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          {/* Unified Brand + Location Pill */}
+          <button
+            type="button"
+            onClick={() => {
+              setLocationOpen((v) => !v);
+              setDisplayOpen(false);
+            }}
+            aria-expanded={locationOpen}
+            title="Pick location, map, or scan nearby clear skies"
+            className={`flex items-center gap-2.5 px-3 py-2 rounded-2xl obs-glass border text-left transition min-w-0 max-w-[54vw] sm:max-w-[300px] ${
+              locationOpen
+                ? 'border-cyan-400/55 bg-cyan-400/12'
+                : 'border-slate-400/20 hover:border-cyan-400/40'
+            }`}
+          >
+            <MapPin className="w-3.5 h-3.5 shrink-0 text-cyan-300" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
                 <h1 className="font-display text-sm font-bold tracking-tight text-slate-50 leading-none">
-                  Prestar
+                  Yozoradar
                 </h1>
-                <p className="text-[10px] font-mono-num text-slate-400 leading-tight mt-0.5 truncate">
-                  {location.name}
-                  <span className="hidden sm:inline">
-                    {' '}
-                    · {location.lat.toFixed(2)}°, {location.lon.toFixed(2)}°
-                  </span>
-                </p>
+                <span className="hidden sm:inline text-[10px] font-mono-num text-slate-400 leading-none">
+                  {location.lat.toFixed(2)}°, {location.lon.toFixed(2)}°
+                </span>
               </div>
+              <p className="text-[10px] text-slate-300 leading-tight mt-0.5 truncate">
+                {location.name}
+              </p>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setLocationOpen((v) => !v)}
-              className={toolBtn(locationOpen)}
-            >
-              <MapPin className="w-3.5 h-3.5 text-cyan-300" />
-              <span className="hidden sm:inline">Location</span>
-            </button>
-          </div>
-
-          {/* Toolbar: own full-width row on phones, inline on desktop */}
-          <div className="flex flex-nowrap md:flex-wrap items-center gap-1.5 sm:gap-2 w-full md:w-auto order-3 md:order-2">
-            <TargetFinder
-              lat={location.lat}
-              lon={location.lon}
-              elevationM={terrain.observerElevationM}
-              currentMs={currentMs}
-              horizon={horizonFn}
-              activeTargetId={activeTargetId}
-              onGo={goToTarget}
-              onClear={() => setActiveTargetId(null)}
+            <ChevronDown
+              className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform ${
+                locationOpen ? 'rotate-180 text-cyan-300' : ''
+              }`}
             />
+          </button>
 
+          <TargetFinder
+            lat={location.lat}
+            lon={location.lon}
+            elevationM={terrain.observerElevationM}
+            currentMs={currentMs}
+            horizon={horizonFn}
+            activeTargetId={activeTargetId}
+            onGo={goToTarget}
+            onClear={() => setActiveTargetId(null)}
+          />
+        </header>
+
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Consolidated Display & Layers Popover */}
+          <div ref={displayMenuRef} className="relative">
             <button
               type="button"
-              onClick={() => setShowConstellations((v) => !v)}
-              title="Toggle constellation stick figures (C)"
-              aria-pressed={showConstellations}
-              className={toolBtn(showConstellations)}
+              onClick={() => {
+                setDisplayOpen((v) => !v);
+                setAgentOpen(false);
+              }}
+              aria-expanded={displayOpen}
+              title="View sensitivity, sky layers & recording options"
+              className={toolBtn(displayOpen)}
             >
-              <Orbit className={`w-3.5 h-3.5 ${showConstellations ? 'text-sky-300' : 'text-slate-400'}`} />
-              <span className="hidden 2xl:inline">Constellations</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowLabels((v) => !v)}
-              title="Toggle star and planet labels (L)"
-              aria-pressed={showLabels}
-              className={toolBtn(false)}
-            >
-              {showLabels ? (
-                <Eye className="w-3.5 h-3.5 text-sky-300" />
-              ) : (
-                <EyeOff className="w-3.5 h-3.5 text-slate-400" />
-              )}
-              <span className="hidden 2xl:inline">Labels</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowBuildings((v) => !v)}
-              title={`Toggle 3D OSM buildings (${buildings.length} loaded)`}
-              aria-pressed={showBuildings}
-              className={toolBtn(false)}
-            >
-              <Building2 className={`w-3.5 h-3.5 ${showBuildings ? 'text-amber-300' : 'text-slate-500'}`} />
-              <span className="hidden 2xl:inline">
-                Buildings{buildings.length > 0 ? ` (${buildings.length})` : ''}
+              <SlidersHorizontal className="w-3.5 h-3.5 text-sky-300" />
+              <span className="hidden sm:inline">Display</span>
+              <span className="text-[10px] font-mono-num text-slate-400 hidden md:inline">
+                · {viewMode === 'photo' ? 'Photo' : 'Eye'}
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setViewMode((m) => (m === 'eye' ? 'photo' : 'eye'))}
-              title="Switch between realistic Naked-Eye darkness and Long-Exposure Astrophotography sensitivity"
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
-                viewMode === 'photo'
-                  ? 'border-indigo-400/50 text-indigo-200 bg-indigo-400/15'
-                  : 'border-slate-400/20 text-slate-200 hover:border-cyan-400/40'
-              }`}
-            >
-              <Camera
-                className={`w-3.5 h-3.5 ${viewMode === 'photo' ? 'text-indigo-300' : 'text-slate-300'}`}
-              />
-              <span>{viewMode === 'photo' ? 'Photo' : 'Eye'}</span>
-            </button>
+            {displayOpen && (
+              <div
+                role="dialog"
+                aria-label="Display & Sky Layer Controls"
+                className="absolute right-0 top-full mt-2 w-64 rounded-2xl obs-glass-strong p-3 space-y-2.5 z-30"
+              >
+                {/* Eye vs Photo Sensitivity */}
+                <div className="space-y-1">
+                  <span className="text-[10px] font-medium text-slate-400 uppercase tracking-wider">
+                    Sensitivity
+                  </span>
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#060912]/75 border border-slate-400/15">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('eye')}
+                      className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium transition ${
+                        viewMode === 'eye'
+                          ? 'bg-cyan-400/20 text-cyan-200 border border-cyan-400/35'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Eye className="w-3.5 h-3.5" /> Eye
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('photo')}
+                      className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium transition ${
+                        viewMode === 'photo'
+                          ? 'bg-indigo-400/20 text-indigo-200 border border-indigo-400/40'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Camera className="w-3.5 h-3.5" /> Photo
+                    </button>
+                  </div>
+                </div>
 
-            <button
-              type="button"
-              onClick={() => setAutoPan((v) => !v)}
-              title="Slow auto-pan for timelapse recordings (P)"
-              aria-pressed={autoPan}
-              className={toolBtn(autoPan)}
-            >
-              <RotateCw
-                className={`w-3.5 h-3.5 ${autoPan ? 'text-cyan-300 animate-[spin_6s_linear_infinite]' : 'text-slate-300'}`}
-              />
-              <span className="hidden 2xl:inline">Auto-pan</span>
-            </button>
+                {/* Layer Toggles */}
+                <div className="space-y-1">
+                  <span className="text-[10px] font-medium text-slate-400 uppercase tracking-wider">
+                    Sky &amp; Horizon Layers
+                  </span>
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowConstellations((v) => !v)}
+                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs border transition ${
+                        showConstellations
+                          ? 'bg-sky-400/12 border-sky-400/35 text-slate-100'
+                          : 'bg-[#060912]/45 border-slate-400/15 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Orbit className="w-3.5 h-3.5 text-sky-300" /> Constellations
+                      </span>
+                      <kbd className="text-[10px] font-mono-num text-slate-400">C</kbd>
+                    </button>
 
-            <button
-              type="button"
-              onClick={() => toggleCinema(true)}
-              title="Cinema mode — hide all overlays for recording (H)"
-              className={toolBtn(false)}
-            >
-              <Clapperboard className="w-3.5 h-3.5 text-rose-300" />
-              <span className="hidden 2xl:inline">Cinema</span>
-            </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowLabels((v) => !v)}
+                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs border transition ${
+                        showLabels
+                          ? 'bg-sky-400/12 border-sky-400/35 text-slate-100'
+                          : 'bg-[#060912]/45 border-slate-400/15 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Eye className="w-3.5 h-3.5 text-cyan-300" /> Star &amp; Planet Labels
+                      </span>
+                      <kbd className="text-[10px] font-mono-num text-slate-400">L</kbd>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowBuildings((v) => !v)}
+                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs border transition ${
+                        showBuildings
+                          ? 'bg-amber-400/12 border-amber-400/35 text-slate-100'
+                          : 'bg-[#060912]/45 border-slate-400/15 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Building2 className="w-3.5 h-3.5 text-amber-300" />
+                        3D Buildings{buildings.length > 0 ? ` (${buildings.length})` : ''}
+                      </span>
+                      <kbd className="text-[10px] font-mono-num text-slate-400">B</kbd>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Camera & Help */}
+                <div className="pt-1 border-t border-slate-400/15 space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => setAutoPan((v) => !v)}
+                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs border transition ${
+                      autoPan
+                        ? 'bg-cyan-400/15 border-cyan-400/40 text-cyan-200'
+                        : 'bg-[#060912]/45 border-slate-400/15 text-slate-300 hover:text-slate-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <RotateCw className="w-3.5 h-3.5 text-cyan-300" /> Slow Auto-Pan
+                    </span>
+                    <kbd className="text-[10px] font-mono-num text-slate-400">P</kbd>
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDisplayOpen(false);
+                        toggleCinema(true);
+                      }}
+                      className="flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs bg-[#060912]/45 border border-slate-400/15 text-slate-200 hover:border-rose-400/40 transition"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Clapperboard className="w-3.5 h-3.5 text-rose-300" /> Cinema
+                      </span>
+                      <kbd className="text-[10px] font-mono-num text-slate-400">H</kbd>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDisplayOpen(false);
+                        setHelpOpen(true);
+                      }}
+                      className="flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs bg-[#060912]/45 border border-slate-400/15 text-slate-200 hover:border-cyan-400/40 transition"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <HelpCircle className="w-3.5 h-3.5 text-slate-300" /> Help
+                      </span>
+                      <kbd className="text-[10px] font-mono-num text-slate-400">?</kbd>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-        </header>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-auto order-2 md:order-3">
           <button
             type="button"
-            onClick={() => setHelpOpen((v) => !v)}
-            aria-label="Help and controls"
-            title="Help & keyboard shortcuts (?)"
-            className={toolBtn(helpOpen)}
-          >
-            <HelpCircle className="w-4 h-4 text-slate-200" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setAgentOpen((v) => !v)}
+            onClick={() => {
+              setAgentOpen((v) => !v);
+              setDisplayOpen(false);
+            }}
             className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium border transition obs-glass ${
               agentOpen
                 ? 'border-cyan-400/55 text-cyan-200 bg-cyan-400/15'
@@ -1008,8 +1114,10 @@ export default function App() {
       <div
         className={`transition-opacity duration-500 ${hudHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
       >
-        {/* Right Live Telemetry HUD (desktop) + compact strip (mobile) */}
+        {/* Right Live Telemetry HUD (collapsible pill on desktop + compact strip on mobile) */}
         <TelemetryPanel
+          open={telemetryOpen}
+          onToggleOpen={() => setTelemetryOpen((v) => !v)}
           weather={activeWeather}
           weatherSource={forecast?.source ?? 'fallback'}
           celestial={celestial}
@@ -1045,6 +1153,7 @@ export default function App() {
       <AgentPanel
         open={agentOpen && !hudHidden}
         onClose={() => setAgentOpen(false)}
+        telemetryOpen={telemetryOpen}
         manifest={manifest}
         network={network}
         byok={byok}

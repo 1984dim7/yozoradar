@@ -223,10 +223,11 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     vec3 moonTint = mix(vec3(0.44, 0.58, 0.88), vec3(0.76, 0.84, 0.98), exp(-moonRho * 3.0));
     sky += moonTint * moonWash;
 
-    // 4. Directional Light Pollution Domes (computed before Milky Way so bright horizon domes wash out faint Milky Way arms)
+    // 4. Directional Light Pollution Domes (attenuated near zenith to prevent atan singularity pinch)
     float az = atan(dir.x, -dir.z);
     float azNorm = fract(az / 6.28318530718);
-    float dirGlow = sampleLightGlow(azNorm, uLightGlow);
+    float dirZenithFade = smoothstep(0.98, 0.40, altClamped);
+    float dirGlow = sampleLightGlow(azNorm, uLightGlow) * dirZenithFade;
     float bortleGlow = clamp((uBortle - 1.5) / 7.5, 0.0, 1.0);
     float domeReach = max(bortleGlow, clamp(dirGlow, 0.0, 1.0));
     float lpHeight = exp(-altClamped * mix(7.5, 2.8, domeReach));

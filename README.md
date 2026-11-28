@@ -1,6 +1,8 @@
-# Prestar — Global 3D Sky & Agentic Observatory
+# Yozoradar — Global 3D Sky & Agentic Observatory
 
-Prestar combines real-time multi-layer cloud forecasts, 360° terrain horizon profiles, 3D building silhouettes, astronomical ephemeris, and directional light-pollution modeling into a single browser-native 3D observatory.
+Yozoradar combines real-time multi-layer cloud forecasts, 360° terrain horizon profiles, 3D building silhouettes, astronomical ephemeris, and directional light-pollution modeling into a single browser-native 3D observatory.
+
+Live URL (GitHub Pages): `https://dim7.jp/yozoradar/`
 
 Built for stargazers, astrophotographers, and sunset chasers — and conforming to the **Open Agentic Web (MVP Profile 0.3)** specification.
 

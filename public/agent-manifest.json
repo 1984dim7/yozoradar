@@ -1,5 +1,5 @@
 {
-  "brand": "Prestar — 3D Sky & Agentic Observatory",
+  "brand": "Yozoradar — 3D Sky & Agentic Observatory",
   "networks": [
     {
       "name": "prestar_sky_observatory",
@@ -38,7 +38,7 @@
   "peer_policy": {
     "mode": "consent",
     "deny_origins": [],
-    "note": "Runs client-side in the visitor's browser with user-supplied BYOK credentials. Every peer origin requires explicit per-session user consent; peers run sandboxed (instructions only, no access to Prestar site actions), and absolute peer URLs must be HTTPS + CORS."
+    "note": "Runs client-side in the visitor's browser with user-supplied BYOK credentials. Every peer origin requires explicit per-session user consent; peers run sandboxed (instructions only, no access to Yozoradar site actions), and absolute peer URLs must be HTTPS + CORS."
   },
   "agent_mcp": {
     "protocol": "nsdeploy-agent-mcp/v1",
