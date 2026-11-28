@@ -1,0 +1,166 @@
+import React from 'react';
+import { Cloud, Eye, Moon, Mountain, Sparkles, Sun, Sunset } from 'lucide-react';
+import type {
+  CelestialSnapshot,
+  HourlyWeather,
+  LightPollutionEstimate,
+  SkyScores,
+  TerrainProfile
+} from '../lib/types';
+
+interface TelemetryPanelProps {
+  weather: HourlyWeather;
+  weatherSource: 'open-meteo' | 'fallback';
+  celestial: CelestialSnapshot;
+  scores: SkyScores;
+  lightPollution: LightPollutionEstimate;
+  terrain: TerrainProfile;
+  loadingData: boolean;
+  onAimSunset: () => void;
+  onAimMilkyWay: () => void;
+  onAimMoon: () => void;
+}
+
+function CloudBar({ label, pct, color }: { label: string; pct: number; color: string }) {
+  return (
+    <div className="space-y-1">
+      <div className="flex justify-between text-[11px]">
+        <span className="text-slate-300">{label}</span>
+        <span className="font-mono-num text-slate-200">{pct}%</span>
+      </div>
+      <div className="h-1.5 rounded-full bg-slate-800/90 overflow-hidden">
+        <div className={`h-full rounded-full transition-all duration-300 ${color}`} style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
+  weather,
+  weatherSource,
+  celestial,
+  scores,
+  lightPollution,
+  terrain,
+  loadingData,
+  onAimSunset,
+  onAimMilkyWay,
+  onAimMoon
+}) => {
+  return (
+    <aside
+      aria-label="Live Sky Telemetry"
+      className="fixed top-16 right-4 z-20 w-[290px] max-w-[calc(100vw-2rem)] rounded-2xl obs-glass p-3.5 space-y-3 hidden md:block"
+    >
+      {/* Dual Score Readout: Stargazing vs Sunset */}
+      <div className="grid grid-cols-2 gap-2">
+        <div className="p-2.5 rounded-xl bg-[#060912]/65 border border-cyan-400/20">
+          <div className="flex items-center justify-between text-[11px] text-cyan-200/90">
+            <span className="flex items-center gap-1">
+              <Sparkles className="w-3.5 h-3.5" />
+              Stargazing
+            </span>
+          </div>
+          <div className="mt-1 flex items-baseline gap-1">
+            <span className="font-mono-num text-2xl font-semibold text-slate-50">
+              {scores.stargazingScore}
+            </span>
+            <span className="text-[11px] text-slate-400">/100</span>
+          </div>
+          <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+            Lim Mag {scores.effectiveLimitingMag.toFixed(1)} · MW {scores.milkyWayVisibility}
+          </p>
+        </div>
+
+        <div className="p-2.5 rounded-xl bg-[#060912]/65 border border-amber-400/20">
+          <div className="flex items-center justify-between text-[11px] text-amber-200/90">
+            <span className="flex items-center gap-1">
+              <Sunset className="w-3.5 h-3.5" />
+              Sunset Glow
+            </span>
+          </div>
+          <div className="mt-1 flex items-baseline gap-1">
+            <span className="font-mono-num text-2xl font-semibold text-slate-50">
+              {scores.sunsetGlowScore}
+            </span>
+            <span className="text-[11px] text-slate-400">/100</span>
+          </div>
+          <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+            Sun Alt {celestial.sun.altitudeDeg.toFixed(1)}°
+          </p>
+        </div>
+      </div>
+
+      {/* 3-Layer Cloud Breakdown */}
+      <div className="p-2.5 rounded-xl bg-[#060912]/60 border border-slate-400/15 space-y-2">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="flex items-center gap-1.5 font-medium text-slate-200">
+            <Cloud className="w-3.5 h-3.5 text-sky-300" />
+            Cloud Layers
+          </span>
+          <span className="text-[10px] font-mono-num text-slate-400">
+            {loadingData ? 'Syncing...' : weatherSource === 'open-meteo' ? 'Open-Meteo' : 'Sim'}
+          </span>
+        </div>
+        <CloudBar label="High (Cirrus · Sunset canvas)" pct={weather.cloudHigh} color="bg-amber-300/80" />
+        <CloudBar label="Mid (Altocumulus)" pct={weather.cloudMid} color="bg-sky-300/80" />
+        <CloudBar label="Low (Stratus · Blocks sky)" pct={weather.cloudLow} color="bg-rose-400/80" />
+      </div>
+
+      {/* Ephemeris & Terrain Summary */}
+      <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] px-0.5">
+        <div className="flex items-center justify-between">
+          <span className="text-slate-400 flex items-center gap-1">
+            <Moon className="w-3 h-3 text-slate-300" /> Moon
+          </span>
+          <span className="font-mono-num text-slate-200">
+            {Math.round(celestial.moon.illumination * 100)}% ({Math.round(celestial.moon.altitudeDeg)}°)
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-slate-400 flex items-center gap-1">
+            <Eye className="w-3 h-3 text-slate-300" /> Humidity
+          </span>
+          <span className="font-mono-num text-slate-200">{weather.humidity}%</span>
+        </div>
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-slate-400 flex items-center gap-1 whitespace-nowrap">
+            <Mountain className="w-3 h-3 text-slate-300" /> Elev
+          </span>
+          <span className="font-mono-num text-slate-200 whitespace-nowrap">
+            {terrain.observerElevationM}m ({terrain.maxPeakDeg}°)
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-slate-400">Bortle</span>
+          <span className="font-mono-num text-amber-300">Class {lightPollution.bortle}</span>
+        </div>
+      </div>
+
+      {/* Quick Camera Targets */}
+      <div className="flex items-center gap-1.5 pt-0.5">
+        <button
+          type="button"
+          onClick={onAimSunset}
+          className="flex-1 flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium bg-amber-400/12 text-amber-200 border border-amber-400/25 hover:bg-amber-400/20 transition"
+        >
+          <Sun className="w-3 h-3" /> Sun
+        </button>
+        <button
+          type="button"
+          onClick={onAimMilkyWay}
+          className="flex-1 flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium bg-cyan-400/12 text-cyan-200 border border-cyan-400/25 hover:bg-cyan-400/20 transition"
+        >
+          <Sparkles className="w-3 h-3" /> Milky Way
+        </button>
+        <button
+          type="button"
+          onClick={onAimMoon}
+          className="flex-1 flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium bg-slate-400/12 text-slate-200 border border-slate-400/25 hover:bg-slate-400/20 transition"
+        >
+          <Moon className="w-3 h-3" /> Moon
+        </button>
+      </div>
+    </aside>
+  );
+};

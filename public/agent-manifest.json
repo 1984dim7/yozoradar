@@ -1,0 +1,83 @@
+{
+  "brand": "Prestar — 3D Sky & Agentic Observatory",
+  "networks": [
+    {
+      "name": "prestar_sky_observatory",
+      "front_man": "sky_concierge",
+      "hocon": "./networks/prestar_sky.network.json",
+      "description": "Global 3D stargazing, cloud layer, terrain horizon, light-pollution, and sunset glow observatory with live interactive sky simulation.",
+      "tags": [
+        "agentified-website",
+        "astronomy",
+        "weather",
+        "3d-simulation",
+        "open-data"
+      ],
+      "sample_queries": [
+        "Analyze tonight's sky here: when is the best stargazing window and can I see the Milky Way?",
+        "How vivid will the sunset be here today? Aim the 3D sky toward the sunset.",
+        "Move the observatory to Mauna Kea Summit and check the best stargazing time in the next 72 hours.",
+        "Scan nearby directions from here and move to the clearest dark-sky spot for tonight."
+      ]
+    }
+  ],
+  "llm_router": {
+    "base_url": "https://api.otari.ai/api/v1",
+    "mock": false,
+    "byok_router": "https://api.otari.ai/api/v1"
+  },
+  "allowed_peers": [],
+  "peer_policy": {
+    "mode": "consent",
+    "deny_origins": [],
+    "note": "Runs client-side in the visitor's browser with user-supplied BYOK credentials. Peer contacts require explicit user consent."
+  },
+  "agent_mcp": {
+    "protocol": "nsdeploy-agent-mcp/v1",
+    "network": "prestar_sky_observatory",
+    "front_man": "sky_concierge",
+    "available": false,
+    "reason": "Static browser-native bundle; all sky actions execute locally via registered site actions."
+  },
+  "theme": {
+    "primary": "#0ea5e9"
+  },
+  "linking": {
+    "protocol": "nsdeploy-link/v1",
+    "exports": [
+      {
+        "network": "prestar_sky_observatory",
+        "front_man": "sky_concierge",
+        "aliases": [
+          "prestar_sky_observatory",
+          "sky_concierge"
+        ],
+        "url": "prestar_sky_observatory"
+      }
+    ],
+    "imports": [],
+    "link_updates": {
+      "mode": "browser-local"
+    }
+  },
+  "deployment": {
+    "mode": "static",
+    "self_contained_runtime": true,
+    "browser_mock": false,
+    "direct_byok": true,
+    "direct_mcp_requires_cors": true,
+    "public_mcp_facade": false
+  },
+  "actions": {
+    "version": 1,
+    "module": "./src/agent/runtime.ts",
+    "agentTools": [
+      "get_sky_report",
+      "set_location",
+      "set_time",
+      "set_camera_view",
+      "find_best_window",
+      "scan_nearby_clear_skies"
+    ]
+  }
+}

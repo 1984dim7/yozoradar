@@ -1,0 +1,27 @@
+{
+  "name": "Prestar Sky Observatory",
+  "description": "Global browser-native 3D stargazing, 3-layer cloud scattering, terrain horizon, OSM building silhouette, and sunset glow observatory.",
+  "url": "./",
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false
+  },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain", "application/json"],
+  "skills": [
+    {
+      "id": "sky_forecast_and_3d_view",
+      "name": "3D Sky & Weather Observatory",
+      "description": "Evaluates 72-hour multi-layer clouds, Bortle light pollution, terrain ridges, and ephemeris for any point on Earth and aims the 3D sky viewport.",
+      "tags": ["astronomy", "weather", "stargazing", "sunset", "3d"]
+    },
+    {
+      "id": "nearby_clear_sky_radar",
+      "name": "Nearby Clear & Dark Sky Radar",
+      "description": "Batch-scans 12 surrounding directions (55 km and 110 km) to locate the clearest dark-sky spot tonight.",
+      "tags": ["geospatial", "weather", "radar"]
+    }
+  ],
+  "wwaw_manifest": "./agent-manifest.json"
+}

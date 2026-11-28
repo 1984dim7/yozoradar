@@ -1,0 +1,117 @@
+@import 'tailwindcss';
+@import 'maplibre-gl/dist/maplibre-gl.css';
+
+:root {
+  --bg-obsidian: #060912;
+  --surface-glass: rgba(9, 14, 28, 0.72);
+  --surface-elevated: rgba(14, 22, 42, 0.86);
+  --border-hairline: rgba(164, 194, 244, 0.16);
+  --border-active: rgba(125, 211, 252, 0.45);
+  --text-primary: #eef4ff;
+  --text-secondary: #98a9c6;
+  --text-muted: #647594;
+  --accent-star: #67e8f9;
+  --accent-sunset: #f59e0b;
+  --accent-good: #34d399;
+  --accent-warn: #fb7185;
+  --font-display: 'Space Grotesk', system-ui, sans-serif;
+  --font-sans: 'Instrument Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-obsidian);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  overflow: hidden;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-glass {
+  background: var(--surface-glass);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+
+.obs-glass-strong {
+  background: var(--surface-elevated);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+}
+
+/* Custom slim scrollbars for drawers */
+.obs-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.obs-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.obs-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 175, 224, 0.22);
+  border-radius: 999px;
+}
+
+.obs-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 175, 224, 0.4);
+}
+
+/* Range inputs */
+input[type='range'].obs-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].obs-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 175, 224, 0.22);
+}
+
+input[type='range'].obs-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent-star);
+  border: 2px solid #060912;
+  margin-top: -5px;
+  box-shadow: 0 0 12px rgba(103, 232, 249, 0.6);
+}
+
+/* MapLibre overrides for compact observatory drawer */
+.maplibregl-ctrl-attrib {
+  font-size: 9px !important;
+  background: rgba(6, 9, 18, 0.65) !important;
+  color: #7c8da8 !important;
+}
+.maplibregl-ctrl-attrib a {
+  color: #93c5fd !important;
+}

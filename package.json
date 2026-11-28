@@ -1,0 +1,30 @@
+{
+  "name": "prestar",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Prestar — Global 3D Sky, Stargazing & Sunset Observatory built for the Open Agentic Web",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "astronomy-engine": "^2.1.19",
+    "lucide-react": "^0.546.0",
+    "maplibre-gl": "^5.3.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "three": "^0.175.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@types/three": "^0.175.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.6"
+  }
+}
