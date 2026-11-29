@@ -1,4 +1,5 @@
 import * as Astronomy from 'astronomy-engine';
+import { computeEclipseState } from './eclipses';
 import type { CelestialBodyPos, CelestialSnapshot, TerrainProfile } from './types';
 
 const DEG2RAD = Math.PI / 180;
@@ -333,6 +334,8 @@ export function computeCelestialSnapshot(
     // Polar day/night edge case: leave null
   }
 
+  const eclipse = computeEclipseState(lat, lon, elevationM, timestampMs);
+
   return {
     timestampMs,
     lstDeg,
@@ -347,6 +350,7 @@ export function computeCelestialSnapshot(
     planets,
     twilightPhase,
     nextSunsetMs,
-    nextSunriseMs
+    nextSunriseMs,
+    eclipse
   };
 }

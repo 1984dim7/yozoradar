@@ -120,3 +120,78 @@ export function hourlyRate(zhr: number, radiantAltDeg: number, limitingMag: numb
   if (radiantAltDeg <= 0) return 0;
   return (zhr * Math.sin((radiantAltDeg * Math.PI) / 180)) / Math.pow(r, Math.max(0, 6.5 - limitingMag));
 }
+
+export interface ShowerPeakViewing {
+  shower: MeteorShower;
+  peakMs: number;
+  viewMs: number;
+  radiantAzDeg: number;
+  radiantAltDeg: number;
+  moonIllum: number;
+  zhrAtView: number;
+}
+
+/**
+ * Finds the best dark-sky viewing moment near a shower's upcoming peak at (lat, lon, elevM).
+ * Searches +/-18h around peakMs in 30-minute steps, preferring astronomical darkness (Sun < -10 deg)
+ * with high radiant elevation and low moonlight interference.
+ */
+export function bestNightViewingMsForShower(
+  shower: MeteorShower,
+  lat: number,
+  lon: number,
+  elevM: number,
+  fromMs: number
+): ShowerPeakViewing {
+  const peakMs = nextPeakMs(shower, fromMs);
+  const obs = new Astronomy.Observer(lat, lon, elevM);
+
+  let bestScore = -1;
+  let bestMs = peakMs;
+  let bestAz = 180;
+  let bestAlt = 35;
+  let bestMoon = 0;
+  let bestZhr = shower.zhr;
+
+  for (let offH = -18; offH <= 18; offH += 0.5) {
+    const ms = peakMs + offH * 3600_000;
+    const date = new Date(ms);
+    const sunEq = Astronomy.Equator(Astronomy.Body.Sun, date, obs, true, true);
+    const sunHor = Astronomy.Horizon(date, obs, sunEq.ra, sunEq.dec, 'normal');
+    if (sunHor.altitude > -10) continue;
+
+    const dLam = wrap180(solarLongitudeJ2000(ms) - shower.lambdaPeak);
+    const days = dLam / DEG_PER_DAY;
+    const zhrNow = shower.zhr * Math.pow(10, -shower.slope * Math.abs(dLam));
+    const raHours = ((((shower.raDeg + shower.dRaPerDay * days) % 360) + 360) % 360) / 15;
+    const decDeg = Math.max(-89, Math.min(89, shower.decDeg + shower.dDecPerDay * days));
+    const radHor = Astronomy.Horizon(date, obs, raHours, decDeg, 'normal');
+    if (radHor.altitude <= 2) continue;
+
+    const moonEq = Astronomy.Equator(Astronomy.Body.Moon, date, obs, true, true);
+    const moonHor = Astronomy.Horizon(date, obs, moonEq.ra, moonEq.dec, 'normal');
+    const moonIllum = Astronomy.Illumination(Astronomy.Body.Moon, date).phase_fraction;
+    const moonPen = moonHor.altitude > 0 ? 1 - 0.55 * Math.pow(moonIllum, 1.4) : 1;
+    const darkWeight = sunHor.altitude <= -16 ? 1.0 : 0.72;
+    const score = zhrNow * Math.sin((radHor.altitude * Math.PI) / 180) * moonPen * darkWeight;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestMs = ms;
+      bestAz = radHor.azimuth;
+      bestAlt = radHor.altitude;
+      bestMoon = moonIllum;
+      bestZhr = zhrNow;
+    }
+  }
+
+  return {
+    shower,
+    peakMs,
+    viewMs: bestMs,
+    radiantAzDeg: bestAz,
+    radiantAltDeg: bestAlt,
+    moonIllum: bestMoon,
+    zhrAtView: bestZhr
+  };
+}

@@ -20,6 +20,13 @@ export interface HourlyWeather {
   visibilityMeters: number;
   temperatureC: number;
   windSpeedKmh: number;
+  windDirectionDeg?: number; // meteorological deg FROM which wind blows (0=N, 90=E)
+  windLowSpeedKmh?: number; // ~850 hPa (~1.5 km)
+  windLowDirDeg?: number;
+  windMidSpeedKmh?: number; // ~500 hPa (~5.5 km)
+  windMidDirDeg?: number;
+  windHighSpeedKmh?: number; // ~300 hPa (~9 km)
+  windHighDirDeg?: number;
   pressureHpa: number;
 }
 
@@ -89,6 +96,8 @@ export interface CelestialBodyPos {
   occludedByTerrain: boolean;
 }
 
+import type { EclipseState } from './eclipses';
+
 export interface CelestialSnapshot {
   timestampMs: number;
   lstDeg: number;
@@ -109,6 +118,7 @@ export interface CelestialSnapshot {
     | 'night';
   nextSunsetMs: number | null;
   nextSunriseMs: number | null;
+  eclipse?: EclipseState;
 }
 
 export interface SkyScores {

@@ -1,6 +1,20 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { Map as MapLibreMap, Marker as MapLibreMarker } from 'maplibre-gl';
-import { CloudSun, Compass, Crosshair, ExternalLink, MapPin, Radar, Search, X } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
+import {
+  CloudSun,
+  Compass,
+  Crosshair,
+  ExternalLink,
+  MapPin,
+  Maximize2,
+  Minimize2,
+  Radar,
+  Search,
+  X
+} from 'lucide-react';
 import {
   GEO_SATELLITES,
   coveringSatellite,
@@ -46,9 +60,12 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
   overlay,
   onChangeOverlay
 }) => {
-  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const inlineMapSlotRef = useRef<HTMLDivElement | null>(null);
+  const expandedMapSlotRef = useRef<HTMLDivElement | null>(null);
+  const mapHostElRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const markerRef = useRef<MapLibreMarker | null>(null);
+  const [mapExpanded, setMapExpanded] = useState(false);
   const [mapLoadError, setMapLoadError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -66,21 +83,51 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
   }, [location.lat, location.lon]);
 
   useEffect(() => {
-    if (!open || !mapContainerRef.current) return;
+    if (!open) setMapExpanded(false);
+  }, [open]);
+
+  useEffect(() => {
+    if (!mapExpanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setMapExpanded(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [mapExpanded]);
+
+  useEffect(() => {
+    const initialSlot = mapExpanded ? expandedMapSlotRef.current : inlineMapSlotRef.current;
+    if (!open || !initialSlot) return;
     if (mapRef.current) {
       mapRef.current.resize();
       return;
     }
 
-    // maplibre-gl (~1 MB) is code-split and only fetched the first time the drawer opens
+    // maplibre-gl (~1 MB) is code-split and only fetched the first time the drawer opens.
+    // A detached host div holds the WebGL canvas so expanding/collapsing reparents it without reloading tiles.
     let disposed = false;
     let map: MapLibreMap | null = null;
-    const container = mapContainerRef.current;
+    const hostEl = document.createElement('div');
+    hostEl.className = 'w-full h-full';
+    initialSlot.appendChild(hostEl);
+    mapHostElRef.current = hostEl;
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            mapRef.current?.resize();
+          })
+        : null;
+    resizeObserver?.observe(hostEl);
+
     import('maplibre-gl')
       .then(({ default: maplibregl }) => {
         if (disposed) return;
         map = new maplibregl.Map({
-          container,
+          container: hostEl,
           style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
           center: [location.lon, location.lat],
           zoom: 6,
@@ -110,12 +157,26 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
 
     return () => {
       disposed = true;
+      resizeObserver?.disconnect();
       map?.remove();
+      hostEl.remove();
+      mapHostElRef.current = null;
       mapRef.current = null;
       markerRef.current = null;
       setMapReady(false);
     };
   }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open || !mapHostElRef.current) return;
+    const target = mapExpanded ? expandedMapSlotRef.current : inlineMapSlotRef.current;
+    if (target && mapHostElRef.current.parentElement !== target) {
+      target.appendChild(mapHostElRef.current);
+    }
+    mapRef.current?.resize();
+    const raf = requestAnimationFrame(() => mapRef.current?.resize());
+    return () => cancelAnimationFrame(raf);
+  }, [open, mapExpanded]);
 
   // Live satellite IR / radar overlays for cross-checking simulated clouds against reality
   useEffect(() => {
@@ -228,7 +289,21 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
     }
   };
 
-  const handleUseMyLocation = () => {
+  const handleUseMyLocation = async () => {
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 15000 });
+        onSelectLocation({
+          name: 'My Current Location',
+          region: 'GPS',
+          lat: Number(pos.coords.latitude.toFixed(4)),
+          lon: Number(pos.coords.longitude.toFixed(4))
+        });
+      } catch {
+        setSearchError('Location permission denied or unavailable. You can allow it in Settings › Yozoradar.');
+      }
+      return;
+    }
     if (!navigator.geolocation) {
       setSearchError('Geolocation is not supported in this browser.');
       return;
@@ -317,15 +392,25 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
 
         {/* MapLibre GL JS Map */}
         <div className="relative h-44 rounded-xl overflow-hidden border border-slate-400/20">
-          <div ref={mapContainerRef} className="w-full h-full" />
+          <div ref={inlineMapSlotRef} className="w-full h-full" />
           {!mapReady && (
             <div className="absolute inset-0 flex items-center justify-center text-[10px] text-slate-400 bg-[#060912]/60">
               {mapLoadError ?? 'Loading map…'}
             </div>
           )}
-          <div className="pointer-events-none absolute bottom-1.5 left-2 px-2 py-0.5 rounded bg-[#060912]/80 text-[10px] font-mono-num text-slate-300 border border-slate-400/15">
-            Click anywhere on Earth to inspect sky
+          <div className="pointer-events-none absolute top-2 left-2 z-10 px-2 py-0.5 rounded bg-[#060912]/80 text-[10px] font-mono-num text-slate-300 border border-slate-400/15">
+            Click anywhere to pick
           </div>
+          <button
+            type="button"
+            onClick={() => setMapExpanded(true)}
+            title="Expand map"
+            aria-label="Expand map"
+            className="absolute top-2 right-2 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#060912]/85 hover:bg-cyan-400/20 text-[10px] font-medium text-slate-200 hover:text-cyan-100 border border-slate-400/25 hover:border-cyan-400/45 transition"
+          >
+            <Maximize2 className="w-3 h-3" />
+            <span>Expand</span>
+          </button>
         </div>
 
         {/* Live reality check: satellite IR clouds, radar, webcams */}
@@ -517,6 +602,126 @@ export const LocationDrawer: React.FC<LocationDrawerProps> = ({
           </div>
         </div>
       </div>
+
+      {mapExpanded &&
+        createPortal(
+          <>
+            <div
+              className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm"
+              onClick={() => setMapExpanded(false)}
+              aria-hidden="true"
+            />
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Expanded location map"
+              className="fixed inset-3 sm:inset-6 lg:inset-10 z-50 flex flex-col rounded-2xl obs-glass-strong border border-cyan-400/30 overflow-hidden shadow-2xl"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-400/15">
+                <div className="flex items-center gap-2 min-w-0">
+                  <MapPin className="w-4 h-4 text-cyan-300 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-slate-100 truncate">
+                      {location.name}
+                    </div>
+                    <div className="text-[11px] font-mono-num text-slate-400">
+                      {location.lat.toFixed(4)}°, {location.lon.toFixed(4)}° · Bortle{' '}
+                      {lightPollution.bortle}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <form onSubmit={handleGeocodeSearch} className="flex items-center gap-1.5">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search city, mountain..."
+                        className="w-40 sm:w-52 pl-8 pr-2.5 py-1 text-xs rounded-lg bg-[#060912]/80 border border-slate-400/20 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/60"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={searching}
+                      className="px-2.5 py-1 rounded-lg text-xs font-medium bg-cyan-400/15 text-cyan-200 border border-cyan-400/30 hover:bg-cyan-400/25 transition disabled:opacity-50"
+                    >
+                      {searching ? '...' : 'Go'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleUseMyLocation}
+                      title="Use my current location"
+                      aria-label="Use my current location"
+                      className="p-1.5 rounded-lg bg-white/5 text-slate-300 border border-slate-400/20 hover:bg-white/10 transition"
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
+                    </button>
+                  </form>
+
+                  <div
+                    className="flex rounded-lg border border-slate-400/20 overflow-hidden text-[10px]"
+                    role="group"
+                    aria-label="Expanded map overlay"
+                  >
+                    {(['none', 'ir', 'radar'] as MapOverlay[]).map((o) => (
+                      <button
+                        key={o}
+                        type="button"
+                        aria-pressed={overlay === o}
+                        onClick={() => onChangeOverlay(o)}
+                        className={`px-2 py-1 transition ${
+                          overlay === o ? 'bg-sky-400/20 text-sky-100' : 'text-slate-400 hover:bg-white/5'
+                        }`}
+                      >
+                        {o === 'none' ? 'Off' : o === 'ir' ? 'Sat IR' : 'Radar'}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setMapExpanded(false)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-cyan-400/15 text-cyan-200 border border-cyan-400/30 hover:bg-cyan-400/25 transition"
+                  >
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span>Done</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMapExpanded(false)}
+                    aria-label="Close expanded map"
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-white/10 transition"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="relative flex-1 min-h-0">
+                <div ref={expandedMapSlotRef} className="w-full h-full" />
+                {!mapReady && (
+                  <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400 bg-[#060912]/60">
+                    {mapLoadError ?? 'Loading map…'}
+                  </div>
+                )}
+                <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1">
+                  <div className="px-2.5 py-1 rounded-lg bg-[#060912]/80 text-[11px] font-mono-num text-slate-200 border border-slate-400/20 w-fit">
+                    Click anywhere on Earth to select site
+                  </div>
+                  {overlayInfo && (
+                    <div className="px-2.5 py-1 rounded-lg bg-[#060912]/80 text-[10px] text-sky-200 border border-sky-400/20 w-fit">
+                      {overlayInfo}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </>,
+          document.body
+        )}
     </aside>
   );
 };

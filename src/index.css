@@ -153,3 +153,13 @@ input[type='range'].obs-range::-webkit-slider-thumb {
     animation: none;
   }
 }
+
+/* Safe-area insets (iPhone notch / Dynamic Island / home indicator, iOS app + mobile Safari).
+   env() resolves to 0 on desktop, so these are no-ops there. Unlayered, so they win over Tailwind utilities. */
+.fixed.top-3 { top: calc(0.75rem + env(safe-area-inset-top)); }
+.fixed.top-4 { top: calc(1rem + env(safe-area-inset-top)); }
+.fixed.top-16 { top: calc(4rem + env(safe-area-inset-top)); }
+.fixed.bottom-3 { bottom: calc(0.75rem + env(safe-area-inset-bottom)); }
+.fixed.bottom-4 { bottom: calc(1rem + env(safe-area-inset-bottom)); }
+.fixed.left-4 { left: calc(1rem + env(safe-area-inset-left)); }
+.fixed.right-4 { right: calc(1rem + env(safe-area-inset-right)); }

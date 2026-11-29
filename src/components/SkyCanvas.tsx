@@ -33,8 +33,10 @@ import type {
   CelestialSnapshot,
   HourlyWeather,
   LightPollutionEstimate,
-  TerrainProfile
+  TerrainProfile,
+  WeatherForecast
 } from '../lib/types';
+import { computeCloudAdvection } from '../lib/weather';
 
 export interface CameraTarget {
   azimuthDeg: number;
@@ -53,6 +55,7 @@ interface SkyCanvasProps {
   lat: number;
   lon: number;
   weather: HourlyWeather;
+  forecast?: WeatherForecast | null;
   celestial: CelestialSnapshot;
   lightPollution: LightPollutionEstimate;
   terrain: TerrainProfile;
@@ -74,6 +77,10 @@ interface SkyCanvasProps {
   cameraTarget: CameraTarget | null;
   /** Simulated meteors from the showers active at the timeline moment (+ sporadics) */
   showMeteors?: boolean;
+  /** True when timeline timelapse is playing (boosts meteor rate proportionally) */
+  playing?: boolean;
+  /** Incremented when jumping to a meteor shower peak to trigger an immediate radiant burst */
+  meteorBurstNonce?: number;
   /** Free-move nonce: each change smoothly returns the eye to the observation origin */
   resetPositionNonce?: number;
   onViewChange?: (view: { azimuthDeg: number; altitudeDeg: number; fovDeg: number }) => void;
@@ -132,6 +139,8 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uSunDir;
   uniform vec3 uMoonDir;
   uniform float uMoonIllum;
+  uniform vec4 uSolarEclipse;
+  uniform vec2 uSolarMoonOffset;
   uniform mat3 uHorToEq;
   uniform vec3 uGalCoreEq;
   uniform vec3 uGalEastEq;
@@ -139,7 +148,13 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
   uniform float uCloudLow;
   uniform float uCloudMid;
   uniform float uCloudHigh;
+  uniform vec2 uCloudDriftLow;
+  uniform vec2 uCloudDriftMid;
+  uniform vec2 uCloudDriftHigh;
+  uniform vec3 uCloudMorph;
+  uniform float uCloudVolumetric;
   uniform float uHumidity;
+  uniform float uHaze;
   uniform float uBortle;
   uniform float uLightGlow[72];
   uniform float uExposureBoost;
@@ -149,6 +164,88 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
 
   ${SHARED_NOISE_GLSL}
   ${MILKY_WAY_UV_GLSL}
+
+  float hgPhase(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.001), 1.5));
+  }
+
+  float cloudSample3D(
+    vec2 proj,
+    float s,
+    float thickness,
+    vec2 scale,
+    vec2 drift,
+    float morph,
+    float warpAmt,
+    float thresh,
+    float soften
+  ) {
+    vec2 p = proj * (1.0 + s * thickness);
+    vec2 uv = p * scale + drift + vec2(s * 0.14, -s * 0.11);
+    vec2 warp = cloudWarp(uv, morph);
+    float n = fbm3(uv + warp * warpAmt);
+    // Fine wispy erosion near billowing cloud tops
+    n -= 0.055 * (noise2(uv * 3.4 - vec2(morph * 0.45, -morph * 0.35)) - 0.5) * (0.4 + 0.6 * s);
+    float heightEnv = smoothstep(0.0, 0.16, s) * smoothstep(1.0, 0.24, s);
+    float localThresh = thresh + s * 0.14;
+    return smoothstep(localThresh, localThresh + soften, n) * heightEnv;
+  }
+
+  vec4 marchCloudLayer(
+    vec2 proj,
+    float cover,
+    vec2 scale,
+    vec2 drift,
+    float morph,
+    float warpAmt,
+    float threshLow,
+    float threshHigh,
+    float soften,
+    float thickness,
+    float densityScale,
+    int steps,
+    vec3 lightDir,
+    vec3 directLightCol,
+    vec3 ambientTop,
+    vec3 ambientBottom,
+    vec3 underglowCol,
+    float phaseVal,
+    float jitter
+  ) {
+    float thresh = mix(threshHigh, threshLow, cover);
+    float invSteps = 1.0 / float(steps);
+    float trans = 1.0;
+    vec3 accum = vec3(0.0);
+    vec2 lightHor = lightDir.xz / max(abs(lightDir.y) + 0.22, 0.22);
+    float lightHorLen = length(lightHor);
+    vec2 lightStep2D = lightHorLen > 0.001 ? (lightHor / lightHorLen) * min(lightHorLen, 2.2) * thickness * 0.32 : vec2(0.0);
+
+    for (int i = 0; i < 8; i++) {
+      if (i >= steps) break;
+      float s = (float(i) + jitter) * invSteps;
+      float d = cloudSample3D(proj, s, thickness, scale, drift, morph, warpAmt, thresh, soften);
+      if (d > 0.004) {
+        // 1-tap self-shadow toward Sun/Moon
+        float sLight = min(0.98, s + 0.26);
+        float dLight = cloudSample3D(proj + lightStep2D, sLight, thickness, scale, drift, morph, warpAmt, thresh, soften);
+        float optLight = (d * 0.45 + dLight * 1.15) * densityScale;
+        float directTrans = exp(-optLight * 1.65);
+        float powder = 1.0 - 0.42 * exp(-optLight * 2.4);
+        float scatter = directTrans * mix(0.65, 1.35, powder) * phaseVal;
+
+        vec3 amb = mix(ambientBottom, ambientTop, smoothstep(0.0, 0.85, s));
+        vec3 under = underglowCol * pow(1.0 - s, 1.6) * exp(-d * 0.6);
+        vec3 stepCol = directLightCol * scatter + amb + under;
+
+        float stepAlpha = clamp(1.0 - exp(-d * densityScale * invSteps * 4.4), 0.0, 1.0);
+        accum += trans * stepAlpha * stepCol;
+        trans *= (1.0 - stepAlpha);
+        if (trans < 0.03) break;
+      }
+    }
+    return vec4(accum, 1.0 - trans);
+  }
 
   void main() {
     vec3 dir = normalize(vWorldDir);
@@ -165,9 +262,10 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     float airmass = 1.0 / max(0.09, altClamped + 0.025 * exp(-11.0 * altClamped));
     float sunDot = max(0.0, dot(dir, normalize(uSunDir)));
 
-    // 1. Atmospheric base gradient across Day -> Sunset -> Twilight -> Night
-    float dayWeight = smoothstep(-0.04, 0.25, sunAlt);
-    float goldenWeight = exp(-pow((sunAlt - 0.015) / 0.11, 2.0));
+    // 1. Atmospheric base gradient across Day -> Sunset -> Twilight -> Night (darkened during solar eclipses)
+    float eclipseSunScale = 1.0 - clamp(uSolarEclipse.z, 0.0, 0.985);
+    float dayWeight = smoothstep(-0.04, 0.25, sunAlt) * eclipseSunScale;
+    float goldenWeight = exp(-pow((sunAlt - 0.015) / 0.11, 2.0)) * eclipseSunScale;
     float twilightWeight = exp(-pow((sunAlt + 0.11) / 0.11, 2.0));
 
     vec3 nightZenith = vec3(0.0035, 0.0055, 0.013);
@@ -192,17 +290,68 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     horizonCol = mix(horizonCol, sunsetHorizon, goldenWeight);
     horizonCol = mix(horizonCol, dayHorizon, dayWeight);
 
+    if (uSolarEclipse.z > 0.01) {
+      float eDay = smoothstep(-0.04, 0.18, sunAlt) * uSolarEclipse.z;
+      zenithCol = mix(zenithCol, vec3(0.008, 0.015, 0.042), eDay * 0.92);
+      horizonCol = mix(horizonCol, vec3(0.32, 0.18, 0.14), eDay * 0.85);
+    }
+
     vec3 sky = mix(zenithCol, horizonCol, horizonFactor);
 
-    // 2. Solar glow & disk (Mie scatter + crimson horizon belt)
-    float mieScatter = pow(sunDot, 6.0) * (0.35 + 0.95 * goldenWeight) * exp(-altClamped * 2.4);
+    // 2. Solar glow, disk, & solar eclipse (partial/annular/total corona + diamond ring)
+    float mieScatter = pow(sunDot, 6.0) * (0.35 + 0.95 * goldenWeight) * exp(-altClamped * 2.4) * eclipseSunScale;
     vec3 sunGlowColor = mix(vec3(1.0, 0.42, 0.14), vec3(1.0, 0.92, 0.78), clamp(sunAlt * 4.0 + 0.35, 0.0, 1.0));
     sky += sunGlowColor * mieScatter * smoothstep(-0.18, 0.05, sunAlt);
 
     if (sunAlt > -0.02) {
-      float sunDisk = smoothstep(0.99945, 0.99982, dot(dir, normalize(uSunDir)));
-      float sunCorona = pow(sunDot, 220.0) * 0.9;
-      sky += sunGlowColor * (sunDisk * 4.5 + sunCorona) * smoothstep(-0.02, 0.02, alt);
+      vec3 sunN = normalize(uSunDir);
+      float altVis = smoothstep(-0.02, 0.02, alt);
+      if (uSolarEclipse.x > 0.001) {
+        vec3 wUp = abs(sunN.y) > 0.995 ? vec3(0.0, 0.0, -1.0) : vec3(0.0, 1.0, 0.0);
+        vec3 sunRight = normalize(cross(sunN, wUp));
+        vec3 sunUp = normalize(cross(sunRight, sunN));
+        float visSunR = 0.024;
+        vec2 sunLocal = vec2(dot(dir, sunRight), dot(dir, sunUp)) / visSunR;
+        float rSun = length(sunLocal);
+        float sunDisc = 1.0 - smoothstep(0.96, 1.04, rSun);
+        vec2 moonLocal = sunLocal - uSolarMoonOffset;
+        float rMoon = length(moonLocal);
+        float moonR = max(uSolarEclipse.w, 0.85);
+        float moonSil = 1.0 - smoothstep(moonR - 0.035, moonR + 0.035, rMoon);
+
+        float exposedSun = sunDisc * (1.0 - moonSil);
+        float sunCoronaBase = pow(sunDot, 220.0) * 0.9 * (1.0 - uSolarEclipse.x * 0.92);
+        sky = mix(sky, vec3(0.005, 0.007, 0.014), moonSil * smoothstep(0.05, 0.65, uSolarEclipse.x) * altVis);
+        sky += sunGlowColor * (exposedSun * 4.5 + sunCoronaBase) * altVis;
+
+        // Pearl-white solar corona + ruby chromosphere rim near/during totality
+        float coronaStrength = smoothstep(0.88, 1.0, uSolarEclipse.x) * (0.25 + 0.75 * uSolarEclipse.y);
+        if (coronaStrength > 0.005 && rSun < 8.0) {
+          float ang = atan(sunLocal.y, sunLocal.x);
+          float streamer = 0.72 + 0.28 * cos(ang * 2.0 + 0.35) + 0.16 * sin(ang * 5.0 - 0.8) + 0.12 * fbm3(vec2(ang * 2.2, rSun * 0.45));
+          float outerCorona = exp(-max(rSun - moonR, 0.0) * 0.78) * streamer * 0.75;
+          float innerCorona = exp(-max(rSun - moonR, 0.0) * 3.8) * 1.65;
+          vec3 coronaCol = mix(vec3(0.82, 0.88, 1.0), vec3(1.0, 0.96, 0.90), exp(-max(rSun - moonR, 0.0) * 2.2));
+          float chromo = exp(-pow((rMoon - moonR - 0.03) / 0.055, 2.0)) * (0.65 + 0.35 * sin(ang * 7.0 + 1.2));
+          vec3 chromoCol = vec3(1.0, 0.22, 0.38) * chromo * 0.85 * uSolarEclipse.y;
+          sky += (coronaCol * (innerCorona + outerCorona) * coronaStrength + chromoCol) * (1.0 - moonSil * 0.95) * altVis;
+        }
+
+        // Diamond ring starburst around 92%-99.8% obscuration
+        float diamondW = smoothstep(0.92, 0.985, uSolarEclipse.x) * (1.0 - smoothstep(0.992, 1.0, uSolarEclipse.x));
+        if (diamondW > 0.005 && length(uSolarMoonOffset) > 0.001) {
+          vec2 beadDir = -normalize(uSolarMoonOffset);
+          vec2 dBead = sunLocal - beadDir * 0.98;
+          float rBead = length(dBead);
+          float beadCore = exp(-rBead * rBead * 28.0) * 5.2;
+          float beadGlow = exp(-rBead * 2.8) * 1.2;
+          sky += vec3(1.0, 0.95, 0.86) * (beadCore + beadGlow) * diamondW * altVis;
+        }
+      } else {
+        float sunDisk = smoothstep(0.99945, 0.99982, dot(dir, sunN));
+        float sunCorona = pow(sunDot, 220.0) * 0.9;
+        sky += sunGlowColor * (sunDisk * 4.5 + sunCorona) * altVis;
+      }
     }
 
     // 3. Physically modeled Moonlight Scattering (non-linear opposition surge + Mie/Rayleigh)
@@ -210,11 +359,18 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     float moonBrightness = pow(clamp(uMoonIllum, 0.0, 1.0), 2.35);
     float moonCos = clamp(dot(dir, normalize(uMoonDir)), -1.0, 1.0);
     float moonRho = acos(moonCos); // angular separation in radians
-    float moonMie = exp(-moonRho * 4.2) * 0.26 + exp(-moonRho * 16.0) * 0.62;
+    float moonMie = exp(-moonRho * mix(4.2, 2.5, uHaze)) * (0.26 + uHaze * 0.34)
+                  + exp(-moonRho * mix(16.0, 10.5, uHaze)) * (0.62 + uHaze * 0.25);
     float moonRayleigh = (0.045 + 0.035 * moonCos * moonCos) * (0.45 + 0.22 * min(airmass, 4.0));
     float moonWash = (moonMie + moonRayleigh) * moonBrightness * moonAbove * (1.0 - dayWeight * 0.92);
     vec3 moonTint = mix(vec3(0.44, 0.58, 0.88), vec3(0.76, 0.84, 0.98), exp(-moonRho * 3.0));
     sky += moonTint * moonWash;
+    float haloCarrier = clamp(uCloudHigh * 0.78 + uHaze * 0.55, 0.0, 1.0);
+    float ring22 = exp(-pow((moonRho - 0.384) / mix(0.032, 0.052, uHaze), 2.0));
+    vec3 ring22Col = mix(vec3(0.95, 0.84, 0.72), vec3(0.76, 0.88, 1.0), smoothstep(0.355, 0.415, moonRho));
+    float moonHaloRing = ring22 * haloCarrier * 0.085 * moonBrightness * moonAbove * (1.0 - dayWeight * 0.95);
+    float moonAureole = exp(-moonRho * 7.5) * uHaze * 0.22 * moonBrightness * moonAbove * (1.0 - dayWeight * 0.94);
+    sky += ring22Col * moonHaloRing + vec3(0.72, 0.78, 0.92) * moonAureole;
 
     // 4. Directional Light Pollution Domes (physically tapered by Bortle & horizon extinction)
     float az = atan(dir.x, -dir.z);
@@ -322,7 +478,7 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     float zenithGlow = pow(bortleNorm, 1.8) * mix(0.045, 0.12, uExposureBoost) * (1.0 - dayWeight) * (0.85 + 0.3 * uHumidity);
     sky += mix(lpUpperHaze, lpHorizonTint, 0.25) * zenithGlow;
 
-    // 6. Three-Layer Procedural Clouds (High Cirrus, Mid Altocumulus, Low Stratus)
+    // 6. Three-Layer Clouds (High Cirrus + Lightweight Volumetric Mid Altocumulus & Low Stratus)
     if (alt > 0.004) {
       vec2 proj = dir.xz / (alt + 0.13);
       float sunsetLit = exp(-pow((sunAlt - 0.005) / 0.10, 2.0));
@@ -331,40 +487,77 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       vec3 cloudDayBase = vec3(0.88, 0.91, 0.96);
       vec3 cloudSunsetUnder = mix(vec3(0.92, 0.34, 0.24), vec3(1.0, 0.68, 0.26), sunAlign);
 
+      // Dominant directional light (Sun during day/twilight, Moon at night) + dual-lobe HG phase
+      float useSun = smoothstep(-0.14, -0.05, sunAlt);
+      vec3 sunN = normalize(uSunDir);
+      vec3 moonN = normalize(uMoonDir);
+      vec3 cloudLightDir = normalize(mix(moonN, sunN, useSun));
+      float lightCos = clamp(dot(dir, cloudLightDir), -1.0, 1.0);
+      float silverPhase = clamp(0.65 * hgPhase(lightCos, 0.66) + 0.35 * hgPhase(lightCos, -0.22), 0.18, 2.8);
+      float moonLightAmt = moonBrightness * moonAbove * (1.0 - dayWeight * 0.95);
+      vec3 sunDirect = mix(vec3(1.02, 0.34, 0.16), vec3(1.18, 0.96, 0.82), smoothstep(-0.02, 0.22, sunAlt)) * eclipseSunScale;
+      vec3 directCol = sunDirect * (dayWeight * 0.95 + sunsetLit * 1.25) + moonTint * moonLightAmt * 0.52;
+      float nightW = 1.0 - dayWeight;
+      vec3 ambTop = vec3(0.015, 0.022, 0.040) * nightW + vec3(0.13, 0.14, 0.26) * sunsetLit + vec3(0.50, 0.58, 0.70) * dayWeight + moonTint * moonWash * 0.28;
+      vec3 ambBot = vec3(0.010, 0.015, 0.028) * nightW + vec3(0.16, 0.09, 0.13) * sunsetLit + vec3(0.28, 0.33, 0.42) * dayWeight + moonTint * moonWash * 0.22;
+      // Interleaved gradient noise jitter removes slice banding in 6-7 step volumetric marches
+      float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+
       if (uCloudHigh > 0.02) {
-        vec2 uvH = proj * vec2(0.55, 1.35) + vec2(uTime * 0.004, uTime * 0.0015);
-        float nH = fbm5(uvH * 1.4 + fbm3(uvH * 0.8));
-        float threshH = mix(0.78, 0.24, uCloudHigh);
-        float maskH = smoothstep(threshH, threshH + 0.26, nH) * smoothstep(0.0, 0.12, alt);
+        float maskH = evalCloudLayerMaskDetail(proj, uCloudHigh, vec2(0.77, 1.89), uCloudDriftHigh, uCloudMorph.z, 1.15, 0.24, 0.78, 0.26) * smoothstep(0.0, 0.12, alt);
         vec3 colH = mix(cloudNightBase * 1.25, cloudDayBase, dayWeight);
         colH = mix(colH, cloudSunsetUnder * 1.12, sunsetLit * (0.45 + 0.55 * sunAlign));
+        colH += directCol * clamp(silverPhase - 0.35, 0.0, 1.4) * 0.18;
         sky = mix(sky, colH, maskH * 0.55);
       }
 
       if (uCloudMid > 0.02) {
-        vec2 uvM = proj * 0.95 + vec2(uTime * 0.008, -uTime * 0.003);
-        float nM = fbm5(uvM * 1.25);
-        float threshM = mix(0.76, 0.20, uCloudMid);
-        float maskM = smoothstep(threshM, threshM + 0.22, nM) * smoothstep(0.0, 0.08, alt);
-        vec3 colM = mix(cloudNightBase, cloudDayBase * 0.88, dayWeight);
-        colM = mix(colM, cloudSunsetUnder * 0.92, sunsetLit * (0.4 + 0.6 * sunAlign));
-        sky = mix(sky, colM, maskM * 0.78);
+        float hFadeM = smoothstep(0.0, 0.08, alt);
+        if (uCloudVolumetric > 0.5) {
+          vec3 midDirect = mix(directCol * 0.92, cloudSunsetUnder * 1.25, sunsetLit * 0.55);
+          vec3 midUnder = lpColor * lpIntensity * 0.28 + cloudSunsetUnder * sunsetLit * 0.24;
+          vec4 volM = marchCloudLayer(
+            proj, uCloudMid, vec2(1.1875, 1.1875), uCloudDriftMid, uCloudMorph.y, 0.85,
+            0.20, 0.76, 0.22, 0.22, 1.45, 6,
+            cloudLightDir, midDirect, ambTop * 0.95, ambBot * 0.92, midUnder, silverPhase, jitter
+          );
+          float wM = 0.82 * hFadeM;
+          sky = sky * (1.0 - volM.a * wM) + volM.rgb * wM;
+        } else {
+          float maskM = evalCloudLayerMaskDetail(proj, uCloudMid, vec2(1.1875, 1.1875), uCloudDriftMid, uCloudMorph.y, 0.85, 0.20, 0.76, 0.22) * hFadeM;
+          vec3 colM = mix(cloudNightBase, cloudDayBase * 0.88, dayWeight);
+          colM = mix(colM, cloudSunsetUnder * 0.92, sunsetLit * (0.4 + 0.6 * sunAlign));
+          sky = mix(sky, colM, maskM * 0.78);
+        }
       }
 
       if (uCloudLow > 0.02) {
-        vec2 uvL = proj * 1.35 + vec2(uTime * 0.013, uTime * 0.004);
-        float nL = fbm5(uvL);
-        float threshL = mix(0.74, 0.16, uCloudLow);
-        float maskL = smoothstep(threshL, threshL + 0.20, nL) * smoothstep(0.0, 0.05, alt);
-        vec3 colL = mix(cloudNightBase * 0.85, cloudDayBase * 0.68, dayWeight);
-        colL = mix(colL, vec3(0.32, 0.16, 0.18), sunsetLit * 0.55);
-        sky = mix(sky, colL, maskL * 0.92);
+        float hFadeL = smoothstep(0.0, 0.05, alt);
+        if (uCloudVolumetric > 0.5) {
+          vec3 lowDirect = mix(directCol * 0.76, vec3(0.86, 0.42, 0.26), sunsetLit * 0.50);
+          vec3 lowUnder = lpColor * lpIntensity * 0.68 + vec3(0.28, 0.13, 0.15) * sunsetLit * 0.35;
+          vec4 volL = marchCloudLayer(
+            proj, uCloudLow, vec2(1.35, 1.35), uCloudDriftLow, uCloudMorph.x, 0.95,
+            0.16, 0.74, 0.20, 0.34, 1.95, 7,
+            cloudLightDir, lowDirect, ambTop * 0.82, ambBot * 0.76, lowUnder, silverPhase, jitter
+          );
+          float wL = 0.94 * hFadeL;
+          sky = sky * (1.0 - volL.a * wL) + volL.rgb * wL;
+        } else {
+          float maskL = evalCloudLayerMaskDetail(proj, uCloudLow, vec2(1.35, 1.35), uCloudDriftLow, uCloudMorph.x, 0.95, 0.16, 0.74, 0.20) * hFadeL;
+          vec3 colL = mix(cloudNightBase * 0.85, cloudDayBase * 0.68, dayWeight);
+          colL = mix(colL, vec3(0.32, 0.16, 0.18), sunsetLit * 0.55);
+          sky = mix(sky, colL, maskL * 0.92);
+        }
       }
     }
 
-    // Soft atmospheric horizon mist
-    float mist = exp(-altClamped * 18.0) * (0.14 + uHumidity * 0.20);
-    sky = mix(sky, horizonCol * (0.35 + 0.65 * dayWeight), mist * 0.52);
+    // Soft atmospheric horizon mist & humid summer-night haze
+    float mist = exp(-altClamped * mix(18.0, 8.5, uHaze)) * (0.12 + uHumidity * 0.16 + uHaze * 0.26);
+    vec3 nightHazeCol = vec3(0.030, 0.036, 0.052) + lpColor * lpIntensity * (0.52 + uHaze * 0.42) + moonTint * moonWash * 0.36;
+    float twilightHaze = clamp(dayWeight + smoothstep(-0.12, 0.06, sunAlt) * 0.55, 0.0, 1.0);
+    vec3 mistCol = mix(nightHazeCol, horizonCol * (0.45 + 0.55 * dayWeight), twilightHaze);
+    sky = mix(sky, mistCol, clamp(mist * (0.48 + uHaze * 0.26), 0.0, 0.72));
 
     // 7. Human Scotopic / Mesopic Vision (Purkinje rod-cone shift in Eye mode)
     float photopicY = dot(sky, vec3(0.2126, 0.7152, 0.0722));
@@ -388,18 +581,26 @@ const STAR_VERTEX_SHADER = /* glsl */ `
 
   varying vec3 vColor;
   varying float vAlpha;
+  varying float vHalo;
 
   uniform float uPixelRatio;
   uniform float uTime;
   uniform vec3 uSunDir;
   uniform vec3 uMoonDir;
   uniform float uMoonIllum;
+  uniform float uSolarEclipseDarken;
   uniform float uBortle;
   uniform float uLightGlow[72];
   uniform float uCloudLow;
   uniform float uCloudMid;
   uniform float uCloudHigh;
+  uniform vec2 uCloudDriftLow;
+  uniform vec2 uCloudDriftMid;
+  uniform vec2 uCloudDriftHigh;
+  uniform vec3 uCloudMorph;
   uniform float uExposureBoost;
+  uniform float uScintillation;
+  uniform float uHaze;
 
   ${SHARED_NOISE_GLSL}
 
@@ -411,6 +612,7 @@ const STAR_VERTEX_SHADER = /* glsl */ `
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       gl_PointSize = 0.0;
       vAlpha = 0.0;
+      vHalo = 0.0;
       return;
     }
 
@@ -424,12 +626,12 @@ const STAR_VERTEX_SHADER = /* glsl */ `
     float baseLimMag = mix(6.8, 3.3, clamp((uBortle - 1.0) / 8.0, 0.0, 1.0)) + uExposureBoost * 1.1;
 
     // 1. Atmospheric extinction near horizon
-    float extLoss = 0.22 * (airmass - 1.0);
+    float extLoss = (0.22 + uHaze * 0.18) * (airmass - 1.0);
 
     // 2. Directional solar twilight washout (western twilight washes out faster than east)
     float sunAlt = uSunDir.y;
     float sunDot = max(0.0, dot(dir, normalize(uSunDir)));
-    float twilightBase = smoothstep(-0.28, -0.02, sunAlt) * 7.5 + smoothstep(-0.02, 0.14, sunAlt) * 6.0;
+    float twilightBase = (smoothstep(-0.28, -0.02, sunAlt) * 7.5 + smoothstep(-0.02, 0.14, sunAlt) * 6.0) * (1.0 - clamp(uSolarEclipseDarken, 0.0, 1.0) * 0.72);
     float twilightDirLoss = twilightBase * (0.65 + 0.55 * pow(sunDot, 1.5));
 
     // 3. Physical Lunar Interference (near-moon glare + dome-wide moonlight scatter)
@@ -456,31 +658,46 @@ const STAR_VERTEX_SHADER = /* glsl */ `
 
     // 5. Local 3-Layer Procedural Cloud Occlusion (matching Sky Dome cloud positions)
     vec2 proj = dir.xz / (alt + 0.13);
-    float blockH = evalCloudLayerMask(proj, uCloudHigh, 1.4 * 0.95, vec2(uTime * 0.004, uTime * 0.0015), 0.24, 0.78, 0.26) * 0.55;
-    float blockM = evalCloudLayerMask(proj, uCloudMid, 0.95 * 1.25, vec2(uTime * 0.008, -uTime * 0.003), 0.20, 0.76, 0.22) * 0.80;
-    float blockL = evalCloudLayerMask(proj, uCloudLow, 1.35, vec2(uTime * 0.013, uTime * 0.004), 0.16, 0.74, 0.20) * 0.95;
+    float blockH = evalCloudLayerMask(proj, uCloudHigh, vec2(0.77, 1.89), uCloudDriftHigh, uCloudMorph.z, 1.15, 0.24, 0.78, 0.26) * 0.55;
+    float blockM = evalCloudLayerMask(proj, uCloudMid, vec2(1.1875, 1.1875), uCloudDriftMid, uCloudMorph.y, 0.85, 0.20, 0.76, 0.22) * 0.80;
+    float blockL = evalCloudLayerMask(proj, uCloudLow, vec2(1.35, 1.35), uCloudDriftLow, uCloudMorph.x, 0.95, 0.16, 0.74, 0.20) * 0.95;
     float cloudTransmittance = clamp((1.0 - blockH) * (1.0 - blockM) * (1.0 - blockL), 0.0, 1.0);
 
-    // Airmass-dependent atmospheric scintillation (calm near zenith, stronger near horizon)
-    float scintAmp = clamp((airmass - 1.0) * 0.065, 0.015, 0.24);
-    float twinkle = 1.0 - scintAmp * (0.5 - 0.5 * sin(uTime * (2.4 + airmass * 0.4) + aPhase));
+    // Temperature, 300hPa jet-stream, and airmass-driven atmospheric scintillation (with chromatic dispersion)
+    float airScint = pow(max(airmass - 0.85, 0.0), 1.15);
+    float scintAmp = clamp((0.025 + airScint * 0.085) * uScintillation, 0.015, 0.48);
+    float scintFreq = (3.0 + airmass * 0.55) * (0.75 + 0.45 * uScintillation);
+    float scintWave = 0.62 * sin(uTime * scintFreq + aPhase)
+                    + 0.38 * sin(uTime * (scintFreq * 1.73 + 1.1) + aPhase * 2.37);
+    float twinkle = clamp(1.0 + scintAmp * scintWave, 0.45, 1.32);
 
     // Perceived brightness hierarchy + retinal cone color threshold (faint stars look silvery-white)
     float brightness = clamp((6.6 - aMag) / 8.0, 0.06, 1.40);
     float perceived = pow(brightness, 1.35);
     float coneColor = mix(smoothstep(3.2, 0.6, aMag), 1.0, uExposureBoost);
+    float brightStar = smoothstep(2.6, -0.5, aMag);
 
-    vColor = mix(vec3(0.90, 0.94, 1.0), aColor, coneColor);
+    // Chromatic dispersion twinkling (red/green/blue phase-shifted flashes on bright/low stars)
+    float dispAmp = clamp((airmass - 1.15) * 0.14 * uScintillation, 0.0, 0.42) * brightStar;
+    vec3 dispTint = vec3(
+      1.0 + dispAmp * sin(uTime * (scintFreq * 1.35) + aPhase),
+      1.0 + dispAmp * 0.55 * sin(uTime * (scintFreq * 1.42) + aPhase + 2.094),
+      1.0 + dispAmp * 1.15 * sin(uTime * (scintFreq * 1.49) + aPhase + 4.188)
+    );
+
+    vColor = clamp(mix(vec3(0.90, 0.94, 1.0), aColor, coneColor) * dispTint, vec3(0.0), vec3(1.5));
+    vHalo = clamp(uHaze * brightStar * (0.65 + 0.35 * min(airmass * 0.5, 1.5)), 0.0, 1.0);
     vAlpha = clamp(visFromMag * cloudTransmittance * twinkle * (0.36 + 0.64 * perceived), 0.0, 1.0);
 
-    float size = mix(1.05, 6.2, pow(brightness, 1.65)) * uPixelRatio;
-    gl_PointSize = vAlpha < 0.02 ? 0.0 : clamp(size, 1.0, 11.5);
+    float size = mix(1.05, 6.2, pow(brightness, 1.65)) * (1.0 + vHalo * 0.55) * uPixelRatio;
+    gl_PointSize = vAlpha < 0.02 ? 0.0 : clamp(size, 1.0, 14.5);
   }
 `;
 
 const STAR_FRAGMENT_SHADER = /* glsl */ `
   varying vec3 vColor;
   varying float vAlpha;
+  varying float vHalo;
 
   void main() {
     if (vAlpha <= 0.015) discard;
@@ -488,7 +705,7 @@ const STAR_FRAGMENT_SHADER = /* glsl */ `
     float d = length(c);
     if (d > 0.5) discard;
     float core = exp(-d * d * 34.0);
-    float halo = exp(-d * d * 8.0) * 0.28;
+    float halo = exp(-d * d * mix(8.0, 4.2, vHalo)) * (0.28 + vHalo * 0.32);
     gl_FragColor = vec4(vColor, (core + halo) * vAlpha);
   }
 `;
@@ -1310,6 +1527,7 @@ const EMPTY_WATER: WaterBody[] = [];
 export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   lat,
   weather,
+  forecast = null,
   celestial,
   lightPollution,
   terrain,
@@ -1326,6 +1544,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   viewMode,
   cameraTarget,
   showMeteors = true,
+  playing = false,
+  meteorBurstNonce = 0,
   resetPositionNonce = 0,
   onViewChange
 }) => {
@@ -1352,6 +1572,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
   const propsRef = useRef({
     lat,
     weather,
+    forecast,
     celestial,
     lightPollution,
     terrain,
@@ -1362,11 +1583,14 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     targetMarker,
     viewMode,
     showMeteors,
+    playing,
+    meteorBurstNonce,
     onViewChange
   });
   propsRef.current = {
     lat,
     weather,
+    forecast,
     celestial,
     lightPollution,
     terrain,
@@ -1377,6 +1601,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     targetMarker,
     viewMode,
     showMeteors,
+    playing,
+    meteorBurstNonce,
     onViewChange
   };
 
@@ -1499,11 +1725,21 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
 
     const sharedLightGlow = new Array(72).fill(0);
 
+    // Shared wind-advected cloud motion uniforms (Sky Dome, Stars, DSOs, and Meteors stay 1:1 synced)
+    const sharedCloudMotion = {
+      uCloudDriftLow: { value: new THREE.Vector2(0, 0) },
+      uCloudDriftMid: { value: new THREE.Vector2(0, 0) },
+      uCloudDriftHigh: { value: new THREE.Vector2(0, 0) },
+      uCloudMorph: { value: new THREE.Vector3(0, 0, 0) }
+    };
+
     // 1. Sky Dome
     const skyUniforms = {
       uSunDir: { value: new THREE.Vector3(0, 0.2, -1) },
       uMoonDir: { value: new THREE.Vector3(0, 0.5, 1) },
       uMoonIllum: { value: 0.5 },
+      uSolarEclipse: { value: new THREE.Vector4(0, 0, 0, 1) },
+      uSolarMoonOffset: { value: new THREE.Vector2(10, 10) },
       uHorToEq: { value: new THREE.Matrix3() },
       uGalCoreEq: { value: new THREE.Vector3(...GALACTIC_BASIS_EQ.core) },
       uGalEastEq: { value: new THREE.Vector3(...GALACTIC_BASIS_EQ.east) },
@@ -1511,7 +1747,10 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       uCloudLow: { value: 0.1 },
       uCloudMid: { value: 0.2 },
       uCloudHigh: { value: 0.3 },
+      ...sharedCloudMotion,
+      uCloudVolumetric: { value: lowPower ? 0.0 : 1.0 },
       uHumidity: { value: 0.5 },
+      uHaze: { value: 0.25 },
       uBortle: { value: 4.0 },
       uLightGlow: { value: sharedLightGlow },
       uExposureBoost: { value: 0.0 },
@@ -1544,12 +1783,16 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       uSunDir: { value: new THREE.Vector3(0, 0.2, -1) },
       uMoonDir: { value: new THREE.Vector3(0, 0.5, 1) },
       uMoonIllum: { value: 0.5 },
+      uSolarEclipseDarken: { value: 0.0 },
       uBortle: { value: 4.0 },
       uLightGlow: { value: sharedLightGlow },
       uCloudLow: { value: 0.1 },
       uCloudMid: { value: 0.2 },
       uCloudHigh: { value: 0.3 },
-      uExposureBoost: { value: 0.0 }
+      ...sharedCloudMotion,
+      uExposureBoost: { value: 0.0 },
+      uScintillation: { value: 0.65 },
+      uHaze: { value: 0.25 }
     };
     const starMat = new THREE.ShaderMaterial({
       vertexShader: STAR_VERTEX_SHADER,
@@ -1588,11 +1831,13 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       uSunDir: starUniforms.uSunDir,
       uMoonDir: starUniforms.uMoonDir,
       uMoonIllum: starUniforms.uMoonIllum,
+      uSolarEclipseDarken: starUniforms.uSolarEclipseDarken,
       uBortle: starUniforms.uBortle,
       uLightGlow: starUniforms.uLightGlow,
       uCloudLow: starUniforms.uCloudLow,
       uCloudMid: starUniforms.uCloudMid,
       uCloudHigh: starUniforms.uCloudHigh,
+      ...sharedCloudMotion,
       uExposureBoost: starUniforms.uExposureBoost,
       uTime: starUniforms.uTime
     };
@@ -1610,6 +1855,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     let meteorActivity: ShowerActivity[] = [];
     let meteorSourcesAtMs = Number.NEGATIVE_INFINITY;
     let meteorSourcesFrame = -1;
+    let lastBurstNonce = propsRef.current.meteorBurstNonce;
 
     // NASA SVS Milky Way map: lazy, never blocks first paint; procedural Milky Way until it fades in
     let mwFade = -1;
@@ -1645,7 +1891,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
     const idle = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
     const mwTimer = window.setTimeout(() => (idle ? idle(loadMilkyWay, { timeout: 2500 }) : loadMilkyWay()), 900);
 
-    // 3. Moon Sprite
+    // 3. Moon Sprite (with Penumbral / Umbral Blood-Moon Lunar Eclipse shading)
     const moonMat = new THREE.ShaderMaterial({
       transparent: false,
       blending: THREE.CustomBlending,
@@ -1654,7 +1900,9 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       depthWrite: false,
       uniforms: {
         uPhaseAngle: { value: 180 },
-        uOpacity: { value: 1 }
+        uOpacity: { value: 1 },
+        uLunarShadow: { value: new THREE.Vector4(10, 10, 2.65, 4.65) },
+        uLunarEclipse: { value: new THREE.Vector2(0, 0) }
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -1667,6 +1915,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         varying vec2 vUv;
         uniform float uPhaseAngle;
         uniform float uOpacity;
+        uniform vec4 uLunarShadow;
+        uniform vec2 uLunarEclipse;
         void main() {
           vec2 p = (vUv - 0.5) * 2.0;
           float r2 = dot(p, p);
@@ -1678,6 +1928,20 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           float lit = smoothstep(-0.08, 0.14, dot(n, sun));
           float mare = 0.85 + 0.15 * sin(p.x * 7.0 + p.y * 5.0) * cos(p.y * 9.0 - p.x * 3.0);
           vec3 col = mix(vec3(0.06, 0.08, 0.13), vec3(0.96, 0.94, 0.88) * mare, lit);
+
+          // Earth's penumbra & copper-red Danjon umbra during lunar eclipses
+          if (uLunarShadow.z > 0.1 && (uLunarEclipse.x > 0.001 || length(uLunarShadow.xy) < uLunarShadow.w + 1.05)) {
+            float dSh = length(p - uLunarShadow.xy);
+            float penMask = 1.0 - smoothstep(uLunarShadow.z * 0.95, uLunarShadow.w, dSh);
+            float umbMask = 1.0 - smoothstep(uLunarShadow.z - 0.14, uLunarShadow.z + 0.12, dSh);
+            col *= mix(vec3(1.0), vec3(0.76, 0.66, 0.58), penMask * 0.65);
+            float coreDepth = clamp(1.0 - dSh / max(uLunarShadow.z, 0.1), 0.0, 1.0);
+            vec3 bloodCol = mix(vec3(0.76, 0.26, 0.08), vec3(0.28, 0.055, 0.022), pow(coreDepth, 0.75)) * (0.72 + 0.28 * mare);
+            float ozoneBand = exp(-pow((dSh - uLunarShadow.z) / 0.11, 2.0));
+            col = mix(col, bloodCol, umbMask * lit);
+            col += vec3(0.06, 0.14, 0.20) * ozoneBand * lit * 0.45;
+          }
+
           float edge = smoothstep(1.0, 0.88, r2);
           gl_FragColor = vec4(col, edge * uOpacity);
         }
@@ -1692,6 +1956,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       uSunDir: { value: new THREE.Vector3(0, 0.2, -1) },
       uMoonDir: { value: new THREE.Vector3(0, 0.5, 1) },
       uMoonIllum: { value: 0.5 },
+      uSolarEclipseDarken: { value: 0.0 },
       uBortle: { value: 4 },
       uLightGlow: { value: sharedLightGlow },
       uHumidity: { value: 0.5 },
@@ -2003,6 +2268,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       const {
         lat: curLat,
         weather: curW,
+        forecast: curForecast,
         celestial: curCel,
         lightPollution: curLP,
         showLabels: curShowLabels,
@@ -2116,46 +2382,105 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
 
       const exposureBoost = curViewMode === 'photo' ? 1.0 : 0.0;
 
+      // Wind-driven cloud advection (cumulative forecast wind + live real-time drift) & morph phase
+      const cloudAdv = computeCloudAdvection(curForecast, curW, curCel.timestampMs, elapsed);
+      sharedCloudMotion.uCloudDriftLow.value.set(cloudAdv.driftLow[0], cloudAdv.driftLow[1]);
+      sharedCloudMotion.uCloudDriftMid.value.set(cloudAdv.driftMid[0], cloudAdv.driftMid[1]);
+      sharedCloudMotion.uCloudDriftHigh.value.set(cloudAdv.driftHigh[0], cloudAdv.driftHigh[1]);
+      sharedCloudMotion.uCloudMorph.value.set(cloudAdv.morph[0], cloudAdv.morph[1], cloudAdv.morph[2]);
+      waterUniforms.uWindDir.value.set(cloudAdv.surfaceWindDirXZ[0], cloudAdv.surfaceWindDirXZ[1]);
+
+      // Solar & Lunar eclipse uniforms (effective moonlight dims during lunar eclipse; daytime sky darkens during solar eclipse)
+      const solarEc = curCel.eclipse?.solar;
+      const lunarEc = curCel.eclipse?.lunar;
+      const solarDarken = solarEc?.active ? solarEc.skyDarkening : 0;
+      const effectiveMoonIllum = curCel.moon.illumination * (lunarEc?.active ? lunarEc.moonLightFactor : 1);
+
       // Update shared uniforms for both Sky Dome & Starfield
       skyUniforms.uSunDir.value.set(sx, sy, sz);
       skyUniforms.uMoonDir.value.set(mx, my, mz);
-      skyUniforms.uMoonIllum.value = curCel.moon.illumination;
+      skyUniforms.uMoonIllum.value = effectiveMoonIllum;
+      skyUniforms.uSolarEclipse.value.set(
+        solarEc?.active ? solarEc.obscuration : 0,
+        solarEc?.active ? solarEc.totality : 0,
+        solarDarken,
+        solarEc?.active ? solarEc.moonRadiusRatio : 1
+      );
+      skyUniforms.uSolarMoonOffset.value.set(
+        solarEc?.active ? solarEc.moonOffsetX : 10,
+        solarEc?.active ? solarEc.moonOffsetY : 10
+      );
+      const jetKmh = curW.windHighSpeedKmh ?? Math.max(35, curW.windSpeedKmh * 4.2);
+      const jetFactor = THREE.MathUtils.clamp((jetKmh - 25) / 115, 0, 1);
+      const coldCrisp = THREE.MathUtils.clamp((18 - curW.temperatureC) / 24, 0, 1);
+      const surfWindFactor = THREE.MathUtils.clamp(curW.windSpeedKmh / 35, 0, 1);
+      const scintStrength = THREE.MathUtils.clamp(
+        0.22 + jetFactor * 0.85 + coldCrisp * 0.38 + surfWindFactor * 0.2,
+        0.15,
+        1.65
+      );
+      const humNorm = THREE.MathUtils.clamp(curW.humidity / 100, 0, 1);
+      const warmFactor = THREE.MathUtils.clamp((curW.temperatureC - 10) / 20, 0, 1);
+      const visLoss = THREE.MathUtils.clamp(1 - curW.visibilityMeters / 24000, 0, 1);
+      const hazeStrength = THREE.MathUtils.clamp(
+        Math.pow(humNorm, 1.6) * (0.45 + 0.55 * warmFactor) + visLoss * 0.45,
+        0,
+        1
+      );
+
       skyUniforms.uCloudLow.value = curW.cloudLow / 100;
       skyUniforms.uCloudMid.value = curW.cloudMid / 100;
       skyUniforms.uCloudHigh.value = curW.cloudHigh / 100;
       skyUniforms.uHumidity.value = curW.humidity / 100;
+      skyUniforms.uHaze.value = hazeStrength;
       skyUniforms.uBortle.value = curLP.bortle;
       skyUniforms.uExposureBoost.value = exposureBoost;
       skyUniforms.uTime.value = elapsed;
 
       starUniforms.uSunDir.value.set(sx, sy, sz);
       starUniforms.uMoonDir.value.set(mx, my, mz);
-      starUniforms.uMoonIllum.value = curCel.moon.illumination;
+      starUniforms.uMoonIllum.value = effectiveMoonIllum;
+      starUniforms.uSolarEclipseDarken.value = solarDarken;
       starUniforms.uCloudLow.value = curW.cloudLow / 100;
       starUniforms.uCloudMid.value = curW.cloudMid / 100;
       starUniforms.uCloudHigh.value = curW.cloudHigh / 100;
       starUniforms.uBortle.value = curLP.bortle;
       starUniforms.uExposureBoost.value = exposureBoost;
+      starUniforms.uScintillation.value = scintStrength;
+      starUniforms.uHaze.value = hazeStrength;
       starUniforms.uTime.value = elapsed;
 
       for (let i = 0; i < 72; i++) {
         sharedLightGlow[i] = curLP.azimuthGlow[i] ?? 0;
       }
 
-      // Moon billboard
+      // Moon billboard (hidden when Sun-Moon separation < 3 deg during solar eclipse so it never collides with sky dome silhouette)
       const cloudBlock = Math.min(1, (curW.cloudLow * 0.95 + curW.cloudMid * 0.65 + curW.cloudHigh * 0.3) / 100);
+      const sunMoonDot = sx * mx + sy * my + sz * mz;
+      const hideMoonForSolarEclipse = Boolean(solarEc?.active) || sunMoonDot > 0.9985;
       moonMesh.position.set(mv.pos.x + mx * 640, mv.pos.y + my * 640, mv.pos.z + mz * 640);
       moonMesh.lookAt(mv.pos);
-      moonMesh.visible = curCel.moon.altitudeDeg > -2;
+      moonMesh.visible = curCel.moon.altitudeDeg > -2 && !hideMoonForSolarEclipse;
       moonMat.uniforms.uPhaseAngle.value = curCel.moon.phaseAngleDeg;
       moonMat.uniforms.uOpacity.value =
         (1 - cloudBlock * 0.72) * THREE.MathUtils.smoothstep(curCel.moon.altitudeDeg, -2, 4);
+      moonMat.uniforms.uLunarShadow.value.set(
+        lunarEc?.active ? lunarEc.shadowOffsetX : 10,
+        lunarEc?.active ? lunarEc.shadowOffsetY : 10,
+        lunarEc?.active ? lunarEc.umbraRadiusRatio : 2.65,
+        lunarEc?.active ? lunarEc.penumbraRadiusRatio : 4.65
+      );
+      moonMat.uniforms.uLunarEclipse.value.set(
+        lunarEc?.active ? lunarEc.umbralObscuration : 0,
+        lunarEc?.active ? lunarEc.totality : 0
+      );
 
-      const ambientTint = THREE.MathUtils.clamp((curCel.sun.altitudeDeg + 10) / 25, 0, 1);
-      const nightness = THREE.MathUtils.clamp((2 - curCel.sun.altitudeDeg) / 10, 0, 1);
+      const eclipseLightScale = 1 - solarDarken * 0.92;
+      const ambientTint = THREE.MathUtils.clamp((curCel.sun.altitudeDeg + 10) / 25, 0, 1) * eclipseLightScale;
+      const nightness = THREE.MathUtils.clamp(Math.max((2 - curCel.sun.altitudeDeg) / 10, solarDarken * 0.85), 0, 1);
       const lpTint = Math.min(1, (curLP.bortle - 1) / 8);
-      const dayFog = THREE.MathUtils.clamp((curCel.sun.altitudeDeg + 2) / 14, 0, 1);
-      const twilightFog = Math.exp(-Math.pow((curCel.sun.altitudeDeg + 3) / 6, 2));
+      const dayFog = THREE.MathUtils.clamp((curCel.sun.altitudeDeg + 2) / 14, 0, 1) * eclipseLightScale;
+      const twilightFog = Math.max(Math.exp(-Math.pow((curCel.sun.altitudeDeg + 3) / 6, 2)) * eclipseLightScale, solarDarken * 0.55);
 
       buildingUniforms.uBaseColor.value.setRGB(
         0.014 + lpTint * 0.008 * nightness + ambientTint * 0.085,
@@ -2175,7 +2500,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       // Shared atmosphere state for terrain / water / roads / buildings
       atmoUniforms.uSunDir.value.set(sx, sy, sz);
       atmoUniforms.uMoonDir.value.set(mx, my, mz);
-      atmoUniforms.uMoonIllum.value = curCel.moon.illumination;
+      atmoUniforms.uMoonIllum.value = effectiveMoonIllum;
+      atmoUniforms.uSolarEclipseDarken.value = solarDarken;
       atmoUniforms.uBortle.value = curLP.bortle;
       atmoUniforms.uHumidity.value = curW.humidity / 100;
       atmoUniforms.uExposureBoost.value = exposureBoost;
@@ -2207,8 +2533,10 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         }
         const prevTarget = renderer.getRenderTarget();
         const prevPixelRatio = starUniforms.uPixelRatio.value;
+        const prevCloudVol = skyUniforms.uCloudVolumetric.value;
         starUniforms.uPixelRatio.value = 0.45;
         lampUniforms.uPixelRatio.value = 0.45;
+        skyUniforms.uCloudVolumetric.value = 0.0;
         waterMesh.visible = false;
         for (let f = 0; f < facesPerFrame; f++) {
           const last = envFace === 5;
@@ -2227,6 +2555,7 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         celestialGroup.position.copy(mv.pos);
         moonMesh.position.set(mv.pos.x + mx * 640, mv.pos.y + my * 640, mv.pos.z + mz * 640);
         meteorLayer.mesh.position.copy(mv.pos);
+        skyUniforms.uCloudVolumetric.value = prevCloudVol;
         starUniforms.uPixelRatio.value = prevPixelRatio;
         lampUniforms.uPixelRatio.value = pixelRatio;
         renderer.setRenderTarget(prevTarget);
@@ -2243,14 +2572,15 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
       roadUniforms.uWet.value = THREE.MathUtils.clamp((curW.humidity - 82) / 16, 0, 1) * 0.7 + cloudBlock * 0.15;
 
       // Meteor showers active at the timeline moment (re-evaluated when the clock moves)
-      if (Math.abs(curCel.timestampMs - meteorSourcesAtMs) > 60_000 || frameCount - meteorSourcesFrame > 600) {
+      const burstTriggered = propsRef.current.meteorBurstNonce !== lastBurstNonce;
+      if (burstTriggered || Math.abs(curCel.timestampMs - meteorSourcesAtMs) > 60_000 || frameCount - meteorSourcesFrame > 600) {
         meteorSourcesAtMs = curCel.timestampMs;
         meteorSourcesFrame = frameCount;
         meteorActivity = activeShowers(curCel.timestampMs);
       }
-      const moonPenalty = curCel.moon.altitudeDeg > 0 ? 1.6 * Math.pow(curCel.moon.illumination, 1.5) : 0;
+      const moonPenalty = curCel.moon.altitudeDeg > 0 ? 1.6 * Math.pow(effectiveMoonIllum, 1.5) : 0;
       const meteorLM = Math.max(2.5, curLP.limitingMagnitude - moonPenalty + (curViewMode === 'photo' ? 0.8 : 0));
-      if (frameCount % 30 === 0 || meteorSources.length === 0) {
+      if (burstTriggered || frameCount % 30 === 0 || meteorSources.length === 0) {
         meteorSources = meteorActivity
           .filter((a) => a.zhrNow >= 1)
           .map((a) => {
@@ -2269,6 +2599,12 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           r: 3
         });
       }
+      if (burstTriggered) {
+        lastBurstNonce = propsRef.current.meteorBurstNonce;
+        if (propsRef.current.showMeteors) {
+          meteorLayer.spawnBurst(meteorSources, elapsed, meteorLM, 3);
+        }
+      }
       meteorLayer.update({
         nowSec: elapsed,
         dt,
@@ -2276,7 +2612,8 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         limitingMag: meteorLM,
         darkness: THREE.MathUtils.clamp((-curCel.sun.altitudeDeg - 4) / 10, 0, 1),
         fovDeg: st.fovDeg,
-        enabled: propsRef.current.showMeteors
+        enabled: propsRef.current.showMeteors,
+        timeScale: propsRef.current.playing ? 6 : 1
       });
 
       // Constellation figures fade in with astronomical darkness (brighter in Photo mode)
@@ -2335,7 +2672,10 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
           if (sc) nextLabels.push({ id: `cmp-${cp.name}`, name: cp.name, kind: 'compass', x: sc.x, y: sc.y });
         }
 
-        const sunDark = THREE.MathUtils.smoothstep(-curCel.sun.altitudeDeg, 3.0, 15.5);
+        const sunDark = Math.max(
+          THREE.MathUtils.smoothstep(-curCel.sun.altitudeDeg, 3.0, 15.5),
+          solarDarken * 0.65
+        );
 
         if (curShowConst && sunDark > 0.3) {
           for (const cc of CONSTELLATION_CENTROIDS) {
@@ -2371,16 +2711,32 @@ export const SkyCanvas: React.FC<SkyCanvasProps> = ({
         if (curShowLabels) {
           if (curCel.sun.altitudeDeg > -6) {
             const sc = projectToScreen(new THREE.Vector3(sx, sy, sz).multiplyScalar(300), w, h);
-            if (sc) nextLabels.push({ id: 'sun', name: 'Sun', kind: 'sun', x: sc.x, y: sc.y });
+            if (sc) {
+              const solarSub = solarEc?.active
+                ? solarEc.totality > 0.95
+                  ? 'Totality'
+                  : solarEc.annular
+                    ? `Annular ${Math.round(solarEc.obscuration * 100)}%`
+                    : `Eclipse ${Math.round(solarEc.obscuration * 100)}%`
+                : undefined;
+              nextLabels.push({ id: 'sun', name: 'Sun', kind: 'sun', sub: solarSub, x: sc.x, y: sc.y });
+            }
           }
-          if (curCel.moon.altitudeDeg > -2) {
+          if (curCel.moon.altitudeDeg > -2 && !hideMoonForSolarEclipse) {
             const sc = projectToScreen(new THREE.Vector3(mx, my, mz).multiplyScalar(300), w, h);
             if (sc) {
+              const lunarSub = lunarEc?.active
+                ? lunarEc.totality > 0.95
+                  ? 'Blood Moon'
+                  : lunarEc.umbralObscuration > 0.01
+                    ? `Umbra ${Math.round(lunarEc.umbralObscuration * 100)}%`
+                    : 'Penumbra'
+                : `${Math.round(curCel.moon.illumination * 100)}%`;
               nextLabels.push({
                 id: 'moon',
                 name: 'Moon',
                 kind: 'moon',
-                sub: `${Math.round(curCel.moon.illumination * 100)}%`,
+                sub: lunarSub,
                 x: sc.x,
                 y: sc.y
               });

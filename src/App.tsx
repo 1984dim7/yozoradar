@@ -36,7 +36,8 @@ import { TargetFinder, type TargetGoMode, type TargetGoResult } from './componen
 import { TelemetryPanel } from './components/TelemetryPanel';
 import { TimelineBar } from './components/TimelineBar';
 import { computeCelestialSnapshot } from './lib/astronomy';
-import { activeShowers, nextPeakMs } from './lib/meteors';
+import type { UpcomingEclipse } from './lib/eclipses';
+import { activeShowers, bestNightViewingMsForShower, nextPeakMs, type MeteorShower } from './lib/meteors';
 import {
   computeBuildingHorizon,
   fetchNearbyBuildings,
@@ -71,7 +72,13 @@ import {
 } from './lib/targets';
 import { createFlatTerrain, fetchTerrainProfile } from './lib/terrain';
 import type { ObserverLocation, TerrainProfile, WeatherForecast } from './lib/types';
-import { computeSkyScores, fetchWeatherForecast, findBestWindows, interpolateWeatherAt } from './lib/weather';
+import {
+  buildAstroModeWeather,
+  computeSkyScores,
+  fetchWeatherForecast,
+  findBestWindows,
+  interpolateWeatherAt
+} from './lib/weather';
 
 const HELP_SEEN_KEY = 'prestar.help.seen.v1';
 
@@ -118,6 +125,8 @@ export default function App() {
   const [cameraTarget, setCameraTarget] = useState<CameraTarget | null>(null);
   const [showConstellations, setShowConstellations] = useState(true);
   const [showMeteors, setShowMeteors] = useState(true);
+  const [astroCloudPct, setAstroCloudPct] = useState(0);
+  const [meteorBurstNonce, setMeteorBurstNonce] = useState(0);
   const [resetPositionNonce, setResetPositionNonce] = useState(0);
   const [cinema, setCinema] = useState(false);
   const [cinemaHint, setCinemaHint] = useState(false);
@@ -277,22 +286,31 @@ export default function App() {
     return () => ctrl.abort();
   }, [location.lat, location.lon, plateauEnabled]);
 
-  // Timelapse loop
+  const forecastMinMs = forecast?.hourly[0]?.timestampMs ?? Date.now();
+  const forecastMaxMs = forecast?.hourly[forecast.hourly.length - 1]?.timestampMs ?? Date.now() + 72 * 3600_000;
+  const isAstroMode = !!forecast && (currentMs < forecastMinMs - 1800_000 || currentMs > forecastMaxMs + 1800_000);
+
+  // In Astro Simulator Mode (outside 72h forecast), scrubber covers the selected local 24h day
+  const dayStartHourBucket = Math.floor(currentMs / 3600_000);
+  const dayStartMs = useMemo(() => {
+    const d = new Date(dayStartHourBucket * 3600_000);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }, [dayStartHourBucket]);
+  const minMs = isAstroMode ? dayStartMs : forecastMinMs;
+  const maxMs = isAstroMode ? dayStartMs + 24 * 3600_000 - 300_000 : forecastMaxMs;
+
+  // Timelapse loop (works seamlessly in both 72h Forecast Mode and 24h Astro Simulator Mode)
   useEffect(() => {
-    if (!playing || !forecast || forecast.hourly.length === 0) return;
-    const minMs = forecast.hourly[0].timestampMs;
-    const maxMs = forecast.hourly[forecast.hourly.length - 1].timestampMs;
+    if (!playing) return;
     const timer = window.setInterval(() => {
       setCurrentMs((prev) => {
-        const next = prev + 10 * 60_000; // +10 min per tick (~3h/sec)
+        const next = prev + (isAstroMode ? 5 * 60_000 : 10 * 60_000);
         return next > maxMs ? minMs : next;
       });
     }, 55);
     return () => window.clearInterval(timer);
-  }, [playing, forecast]);
-
-  const minMs = forecast?.hourly[0]?.timestampMs ?? Date.now();
-  const maxMs = forecast?.hourly[forecast.hourly.length - 1]?.timestampMs ?? Date.now() + 72 * 3600_000;
+  }, [playing, minMs, maxMs, isAstroMode]);
 
   const lightPollution = useMemo(
     () => estimateLightPollution(location.lat, location.lon, bortleOverride, terrain.observerElevationM),
@@ -302,23 +320,14 @@ export default function App() {
   );
 
   const activeWeather = useMemo(() => {
+    if (isAstroMode) {
+      return buildAstroModeWeather(currentMs, location.lat, astroCloudPct);
+    }
     if (!forecast) {
-      return {
-        time: new Date(currentMs).toISOString(),
-        timestampMs: currentMs,
-        cloudCover: 18,
-        cloudLow: 5,
-        cloudMid: 12,
-        cloudHigh: 25,
-        humidity: 48,
-        visibilityMeters: 24000,
-        temperatureC: 12,
-        windSpeedKmh: 8,
-        pressureHpa: 1016
-      };
+      return buildAstroModeWeather(currentMs, location.lat, 18);
     }
     return interpolateWeatherAt(forecast, currentMs);
-  }, [forecast, currentMs]);
+  }, [forecast, currentMs, isAstroMode, location.lat, astroCloudPct]);
 
   // Meteor showers active at the timeline moment (recomputed per 10 min of timeline)
   const meteorBucket = Math.floor(currentMs / 600_000);
@@ -452,7 +461,9 @@ export default function App() {
   const handleJumpNextSunset = useCallback(() => {
     setPlaying(false);
     const targetMs =
-      bestWindows.bestSunsetHour?.timestampMs ?? celestial.nextSunsetMs ?? currentMs + 3 * 3600_000;
+      (!isAstroMode ? bestWindows.bestSunsetHour?.timestampMs : null) ??
+      celestial.nextSunsetMs ??
+      currentMs + 3 * 3600_000;
     setCurrentMs(targetMs);
     const snap = computeCelestialSnapshot(
       location.lat,
@@ -463,6 +474,7 @@ export default function App() {
     );
     aimCamera(snap.sun.azimuthDeg, Math.max(8, snap.sun.altitudeDeg + 7));
   }, [
+    isAstroMode,
     bestWindows.bestSunsetHour,
     celestial.nextSunsetMs,
     currentMs,
@@ -471,6 +483,38 @@ export default function App() {
     terrain,
     aimCamera
   ]);
+
+  const handleReturnToLive = useCallback(() => {
+    setPlaying(false);
+    setCurrentMs(Date.now());
+  }, []);
+
+  const handleJumpToShower = useCallback(
+    (shower: MeteorShower) => {
+      setPlaying(false);
+      const peak = bestNightViewingMsForShower(
+        shower,
+        location.lat,
+        location.lon,
+        terrain.observerElevationM,
+        currentMs
+      );
+      setCurrentMs(peak.viewMs);
+      setShowMeteors(true);
+      setMeteorBurstNonce((n) => n + 1);
+      aimCamera(peak.radiantAzDeg, Math.max(22, Math.min(68, peak.radiantAltDeg)), 76);
+    },
+    [location.lat, location.lon, terrain.observerElevationM, currentMs, aimCamera]
+  );
+
+  const handleJumpToEclipse = useCallback(
+    (ec: UpcomingEclipse) => {
+      setPlaying(false);
+      setCurrentMs(ec.peakMs);
+      aimCamera(ec.azimuthDeg, Math.max(6, ec.altitudeDeg), ec.type === 'solar' ? 28 : 24);
+    },
+    [aimCamera]
+  );
 
   /**
    * Shared by the Find popover and the aim_at_target agent tool: aims the camera at a target, jumping
@@ -922,6 +966,7 @@ export default function App() {
         lat={location.lat}
         lon={location.lon}
         weather={activeWeather}
+        forecast={forecast}
         celestial={celestial}
         lightPollution={lightPollution}
         terrain={terrain}
@@ -938,6 +983,8 @@ export default function App() {
         viewMode={viewMode}
         cameraTarget={cameraTarget}
         showMeteors={showMeteors}
+        playing={playing}
+        meteorBurstNonce={meteorBurstNonce}
         resetPositionNonce={resetPositionNonce}
       />
 
@@ -1311,7 +1358,7 @@ export default function App() {
           open={telemetryOpen}
           onToggleOpen={() => setTelemetryOpen((v) => !v)}
           weather={activeWeather}
-          weatherSource={forecast?.source ?? 'fallback'}
+          weatherSource={isAstroMode ? 'astro' : (forecast?.source ?? 'fallback')}
           mlCalibratedPairs={cloudCalReady ? (getLoadedCloudCalibration()?.metarSkyModel?.samplePairs ?? 0) : 0}
           celestial={celestial}
           scores={scores}
@@ -1325,20 +1372,30 @@ export default function App() {
           onAimMoon={() => aimCamera(celestial.moon.azimuthDeg, Math.max(10, celestial.moon.altitudeDeg))}
         />
 
-        {/* Bottom 72-Hour Timeline & Quick Jump Bar */}
+        {/* Bottom 72-Hour Forecast / Any-Year Astro Timeline, Eclipse & Shower Jump Bar */}
         <TimelineBar
+          lat={location.lat}
+          lon={location.lon}
+          elevationM={terrain.observerElevationM}
           minMs={minMs}
           maxMs={maxMs}
           currentMs={currentMs}
           playing={playing}
+          isAstroMode={isAstroMode}
+          astroCloudPct={astroCloudPct}
+          eclipse={celestial.eclipse}
+          onChangeAstroCloudPct={setAstroCloudPct}
           onChangeTime={(ms) => {
             setPlaying(false);
             setCurrentMs(ms);
           }}
           onTogglePlay={() => setPlaying((p) => !p)}
+          onReturnToLive={handleReturnToLive}
           bestWindows={bestWindows}
           onJumpBestStargazing={handleJumpBestStargazing}
           onJumpNextSunset={handleJumpNextSunset}
+          onJumpToShower={handleJumpToShower}
+          onJumpToEclipse={handleJumpToEclipse}
         />
       </div>
 

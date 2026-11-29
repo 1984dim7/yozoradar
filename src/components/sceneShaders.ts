@@ -63,10 +63,49 @@ export const SHARED_NOISE_GLSL = /* glsl */ `
     return mix(g0, g1, frac);
   }
 
-  float evalCloudLayerMask(vec2 proj, float cover, float scale, vec2 drift, float threshLow, float threshHigh, float soften) {
+  vec2 cloudWarp(vec2 uv, float morph) {
+    vec2 p = uv * 0.48;
+    vec2 a = vec2(morph * 0.34, -morph * 0.22);
+    vec2 b = vec2(-morph * 0.26 + 5.2, morph * 0.31 + 1.7);
+    float wx = (noise2(p + a) * 0.67 + noise2(p * 2.05 - a * 1.4 + vec2(3.1, 7.4)) * 0.33) - 0.5;
+    float wy = (noise2(p + b) * 0.67 + noise2(p * 2.05 - b * 1.4 + vec2(8.3, 2.9)) * 0.33) - 0.5;
+    return vec2(wx, wy);
+  }
+
+  float evalCloudLayerMaskDetail(
+    vec2 proj,
+    float cover,
+    vec2 scale,
+    vec2 drift,
+    float morph,
+    float warpAmt,
+    float threshLow,
+    float threshHigh,
+    float soften
+  ) {
     if (cover <= 0.02) return 0.0;
     vec2 uv = proj * scale + drift;
-    float n = fbm3(uv);
+    vec2 warp = cloudWarp(uv, morph);
+    float n = fbm5(uv + warp * warpAmt);
+    float thresh = mix(threshHigh, threshLow, cover);
+    return smoothstep(thresh, thresh + soften, n);
+  }
+
+  float evalCloudLayerMask(
+    vec2 proj,
+    float cover,
+    vec2 scale,
+    vec2 drift,
+    float morph,
+    float warpAmt,
+    float threshLow,
+    float threshHigh,
+    float soften
+  ) {
+    if (cover <= 0.02) return 0.0;
+    vec2 uv = proj * scale + drift;
+    vec2 warp = cloudWarp(uv, morph);
+    float n = fbm3(uv + warp * warpAmt);
     float thresh = mix(threshHigh, threshLow, cover);
     return smoothstep(thresh, thresh + soften, n);
   }
@@ -85,6 +124,7 @@ export const ATMOSPHERE_GLSL = /* glsl */ `
   uniform vec3 uSunDir;
   uniform vec3 uMoonDir;
   uniform float uMoonIllum;
+  uniform float uSolarEclipseDarken;
   uniform float uBortle;
   uniform float uLightGlow[72];
   uniform float uHumidity;
@@ -109,8 +149,9 @@ export const ATMOSPHERE_GLSL = /* glsl */ `
     float horizonFactor = pow(1.0 - clamp(alt, 0.0, 1.0), 3.2);
     float airmass = 1.0 / max(0.09, alt + 0.025 * exp(-11.0 * alt));
 
-    float dayWeight = smoothstep(-0.04, 0.25, sunAlt);
-    float goldenWeight = exp(-pow((sunAlt - 0.015) / 0.11, 2.0));
+    float eclipseSunScale = 1.0 - clamp(uSolarEclipseDarken, 0.0, 0.985);
+    float dayWeight = smoothstep(-0.04, 0.25, sunAlt) * eclipseSunScale;
+    float goldenWeight = exp(-pow((sunAlt - 0.015) / 0.11, 2.0)) * eclipseSunScale;
     float twilightWeight = exp(-pow((sunAlt + 0.11) / 0.11, 2.0));
 
     vec3 zenithCol = vec3(0.0035, 0.0055, 0.013);
@@ -123,9 +164,15 @@ export const ATMOSPHERE_GLSL = /* glsl */ `
     horizonCol = mix(horizonCol, mix(vec3(0.75, 0.35, 0.22), vec3(1.0, 0.56, 0.18), pow(sunDot, 2.2)), goldenWeight);
     horizonCol = mix(horizonCol, vec3(0.46, 0.68, 0.90), dayWeight);
 
+    if (uSolarEclipseDarken > 0.01) {
+      float eDay = smoothstep(-0.04, 0.18, sunAlt) * uSolarEclipseDarken;
+      zenithCol = mix(zenithCol, vec3(0.008, 0.015, 0.042), eDay * 0.92);
+      horizonCol = mix(horizonCol, vec3(0.30, 0.17, 0.13), eDay * 0.85);
+    }
+
     vec3 sky = mix(zenithCol, horizonCol, horizonFactor);
 
-    float mieScatter = pow(sunDot, 6.0) * (0.35 + 0.95 * goldenWeight) * exp(-alt * 2.4);
+    float mieScatter = pow(sunDot, 6.0) * (0.35 + 0.95 * goldenWeight) * exp(-alt * 2.4) * eclipseSunScale;
     vec3 sunGlowColor = mix(vec3(1.0, 0.42, 0.14), vec3(1.0, 0.92, 0.78), clamp(sunAlt * 4.0 + 0.35, 0.0, 1.0));
     sky += sunGlowColor * mieScatter * smoothstep(-0.18, 0.05, sunAlt);
 
@@ -164,7 +211,7 @@ export const ATMOSPHERE_GLSL = /* glsl */ `
 
   /** Eye-mode scotopic / mesopic Purkinje shift (identical to the sky dome's step 7) */
   vec3 applyHumanVision(vec3 c) {
-    float dayW = smoothstep(-0.04, 0.25, uSunDir.y);
+    float dayW = smoothstep(-0.04, 0.25, uSunDir.y) * (1.0 - clamp(uSolarEclipseDarken, 0.0, 0.985));
     float photopicY = dot(c, vec3(0.2126, 0.7152, 0.0722));
     float scotopicY = dot(c, vec3(0.06, 0.56, 0.38));
     vec3 scot = vec3(0.84, 0.93, 1.08) * scotopicY;
@@ -230,7 +277,7 @@ export const GROUND_LIGHT_GLSL = /* glsl */ `
     float golden = 1.0 - smoothstep(0.0, 0.30, sunAltLocal);
     vec3 sunCol = mix(vec3(1.0, 0.93, 0.84), vec3(1.0, 0.36, 0.17), golden);
     sunCol = mix(sunCol, vec3(1.0, 0.30, 0.34), (1.0 - smoothstep(-0.02, 0.012, sunAltLocal)) * 0.6); // alpenglow
-    float sunI = mix(1.15, 3.0, smoothstep(0.02, 0.5, sunAltLocal)) * sunVis * (1.0 - 0.72 * uCloudCover);
+    float sunI = mix(1.15, 3.0, smoothstep(0.02, 0.5, sunAltLocal)) * sunVis * (1.0 - 0.72 * uCloudCover) * (1.0 - clamp(uSolarEclipseDarken, 0.0, 0.985));
     float ndl = dot(n, L);
     float diffuse = mix(max(ndl, 0.0), max((ndl + 0.18) / 1.18, 0.0), 0.22);
     vec3 direct = sunCol * sunI * diffuse;
@@ -765,7 +812,8 @@ export const WATER_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // Water body: dark, slightly teal by day, sunset-tinted subsurface scatter, near-black at night
-    float dayW = smoothstep(-0.04, 0.25, uSunDir.y);
+    float eclipseScale = 1.0 - clamp(uSolarEclipseDarken, 0.0, 0.985);
+    float dayW = smoothstep(-0.04, 0.25, uSunDir.y) * eclipseScale;
     vec3 skyAmb = atmoSkyColor(vec3(0.0, 1.0, 0.0));
     vec3 deep = vec3(0.010, 0.034, 0.042) * (0.25 + 0.75 * dayW) + skyAmb * vec3(0.05, 0.08, 0.09);
     deep += vec3(0.02, 0.012, 0.006) * clamp((uBortle - 3.0) / 6.0, 0.0, 1.0) * uNight;
@@ -780,7 +828,7 @@ export const WATER_FRAGMENT_SHADER = /* glsl */ `
       float D = beckmannD(max(dot(N, H), 0.0), max(rough, 0.03));
       float golden = 1.0 - smoothstep(0.0, 0.32, Ls.y);
       vec3 sunCol = mix(vec3(1.0, 0.92, 0.80), vec3(1.0, 0.45, 0.16), golden);
-      float sunE = mix(2.2, 5.5, smoothstep(0.0, 0.4, Ls.y)) * smoothstep(-0.02, 0.015, Ls.y) * (1.0 - 0.85 * uCloudCover);
+      float sunE = mix(2.2, 5.5, smoothstep(0.0, 0.4, Ls.y)) * smoothstep(-0.02, 0.015, Ls.y) * (1.0 - 0.85 * uCloudCover) * eclipseScale;
       spec += sunCol * sunE * D * schlick(dot(H, -V)) * max(dot(N, Ls), 0.0) / (4.0 * nDotV);
     }
     // Moon road

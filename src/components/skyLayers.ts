@@ -14,11 +14,16 @@ const SKY_VIS_GLSL = /* glsl */ `
   uniform vec3 uSunDir;
   uniform vec3 uMoonDir;
   uniform float uMoonIllum;
+  uniform float uSolarEclipseDarken;
   uniform float uBortle;
   uniform float uLightGlow[72];
   uniform float uCloudLow;
   uniform float uCloudMid;
   uniform float uCloudHigh;
+  uniform vec2 uCloudDriftLow;
+  uniform vec2 uCloudDriftMid;
+  uniform vec2 uCloudDriftHigh;
+  uniform vec3 uCloudMorph;
   uniform float uExposureBoost;
   uniform float uTime;
 
@@ -29,7 +34,7 @@ const SKY_VIS_GLSL = /* glsl */ `
     float extLoss = 0.22 * (airmass - 1.0);
     float sunAlt = uSunDir.y;
     float sunDot = max(0.0, dot(dir, normalize(uSunDir)));
-    float twilight = (smoothstep(-0.28, -0.02, sunAlt) * 7.5 + smoothstep(-0.02, 0.14, sunAlt) * 6.0) * (0.65 + 0.55 * pow(sunDot, 1.5));
+    float twilight = (smoothstep(-0.28, -0.02, sunAlt) * 7.5 + smoothstep(-0.02, 0.14, sunAlt) * 6.0) * (0.65 + 0.55 * pow(sunDot, 1.5)) * (1.0 - clamp(uSolarEclipseDarken, 0.0, 1.0) * 0.72);
     float moonAbove = smoothstep(-0.03, 0.08, uMoonDir.y);
     float moonRho = acos(clamp(dot(dir, normalize(uMoonDir)), -1.0, 1.0));
     float moonLoss = (exp(-moonRho * 4.5) * 3.6 + exp(-moonRho * 15.0) * 3.0 + 1.65 * (0.45 + 0.15 * min(airmass, 4.0))) *
@@ -43,9 +48,9 @@ const SKY_VIS_GLSL = /* glsl */ `
   float skyCloudTransmittance(vec3 dir) {
     float alt = max(dir.y, 0.0);
     vec2 proj = dir.xz / (alt + 0.13);
-    float h = evalCloudLayerMask(proj, uCloudHigh, 1.4 * 0.95, vec2(uTime * 0.004, uTime * 0.0015), 0.24, 0.78, 0.26) * 0.55;
-    float m = evalCloudLayerMask(proj, uCloudMid, 0.95 * 1.25, vec2(uTime * 0.008, -uTime * 0.003), 0.20, 0.76, 0.22) * 0.80;
-    float l = evalCloudLayerMask(proj, uCloudLow, 1.35, vec2(uTime * 0.013, uTime * 0.004), 0.16, 0.74, 0.20) * 0.95;
+    float h = evalCloudLayerMask(proj, uCloudHigh, vec2(0.77, 1.89), uCloudDriftHigh, uCloudMorph.z, 1.15, 0.24, 0.78, 0.26) * 0.55;
+    float m = evalCloudLayerMask(proj, uCloudMid, vec2(1.1875, 1.1875), uCloudDriftMid, uCloudMorph.y, 0.85, 0.20, 0.76, 0.22) * 0.80;
+    float l = evalCloudLayerMask(proj, uCloudLow, vec2(1.35, 1.35), uCloudDriftLow, uCloudMorph.x, 0.95, 0.16, 0.74, 0.20) * 0.95;
     return clamp((1.0 - h) * (1.0 - m) * (1.0 - l), 0.0, 1.0);
   }
 `;
@@ -458,6 +463,8 @@ export interface MeteorFrame {
   darkness: number;
   fovDeg: number;
   enabled: boolean;
+  /** Multiplier for spawn rate during timelapse playback (1 in real-time) */
+  timeScale?: number;
 }
 
 interface Meteor {
@@ -466,13 +473,15 @@ interface Meteor {
   end: THREE.Vector3;
   t0: number;
   dur: number;
+  trainDur: number;
+  fireball: boolean;
   bright: number;
   speed: number;
   trail: number;
 }
 
 const METEOR_R = 600;
-const MAX_METEORS = 24;
+const MAX_METEORS = 36;
 
 export class MeteorLayer {
   readonly mesh: THREE.Mesh;
@@ -523,6 +532,8 @@ export class MeteorLayer {
       end: new THREE.Vector3(),
       t0: 0,
       dur: 0.5,
+      trainDur: 0.28,
+      fireball: false,
       bright: 0,
       speed: 0.5,
       trail: 0.4
@@ -534,8 +545,8 @@ export class MeteorLayer {
     return this.pool.filter((m) => m.active).length;
   }
 
-  /** Spawn one meteor from a source now (also used by the dev hook to preview a shower) */
-  spawn(src: MeteorSource, nowSec: number, limitingMag: number): boolean {
+  /** Spawn one meteor from a source now (also used by shower-peak jumps & dev preview) */
+  spawn(src: MeteorSource, nowSec: number, limitingMag: number, forceFireball = false): boolean {
     const slot = this.pool.find((m) => !m.active);
     if (!slot) return false;
     const P = this.tmpA;
@@ -572,30 +583,49 @@ export class MeteorLayer {
     slot.end.copy(P).multiplyScalar(Math.cos(L)).addScaledVector(t, Math.sin(L)).normalize();
     // Angular speed ~ V / 100 km slant range, foreshortened by sin(D)
     const angSpeed = src.speedKms * 0.57 * Math.max(0.25, sinD);
-    slot.dur = THREE.MathUtils.clamp(lenDeg / angSpeed, 0.3, 0.85);
-    // Brightness from the population index: N(<m) ~ r^m
-    const mag = Math.max(-3.5, limitingMag + Math.log(Math.max(1e-4, Math.random())) / Math.log(Math.max(1.6, src.r)));
-    slot.bright = THREE.MathUtils.clamp((limitingMag + 0.5 - mag) / 3.5, 0.08, 1.6);
+    slot.dur = THREE.MathUtils.clamp(lenDeg / angSpeed, 0.3, 0.9);
+    // Brightness from the population index: N(<m) ~ r^m, with rare bolides / fireballs
+    let mag = Math.max(-4.5, limitingMag + Math.log(Math.max(1e-4, Math.random())) / Math.log(Math.max(1.6, src.r)));
+    if (forceFireball) mag = Math.min(mag, -3.2 - Math.random() * 1.2);
+    const fireball = mag <= -2.2;
+    slot.fireball = fireball;
+    slot.trainDur = fireball ? 1.5 + Math.random() * 1.1 : 0.28;
+    slot.bright = THREE.MathUtils.clamp((limitingMag + 0.5 - mag) / 3.5, 0.08, fireball ? 2.3 : 1.6);
     slot.speed = THREE.MathUtils.clamp((src.speedKms - 20) / 50, 0, 1);
-    slot.trail = 0.35 + 0.25 * Math.min(1, slot.bright);
+    slot.trail = fireball ? 0.58 + 0.22 * Math.min(1, slot.bright * 0.5) : 0.35 + 0.25 * Math.min(1, slot.bright);
     slot.t0 = nowSec;
     slot.active = true;
     return true;
   }
 
+  /** Immediate staggered burst from the strongest active shower when jumping to a shower peak */
+  spawnBurst(sources: MeteorSource[], nowSec: number, limitingMag: number, count = 3): void {
+    const primary = sources.find((s) => s.radiant && s.hourlyRate > 0) ?? sources[0];
+    if (!primary) return;
+    for (let i = 0; i < count; i++) {
+      this.spawn(primary, nowSec + i * 0.28, limitingMag, i === 0);
+    }
+  }
+
   update(frame: MeteorFrame): void {
-    const { nowSec, dt, sources, limitingMag, darkness, fovDeg, enabled } = frame;
+    const { nowSec, dt, sources, limitingMag, darkness, fovDeg, enabled, timeScale = 1 } = frame;
     if (enabled && darkness > 0.02) {
       let total = 0;
       for (const s of sources) total += s.hourlyRate;
-      const lambda = (total / 3600) * dt;
-      if (lambda > 0 && Math.random() < 1 - Math.exp(-lambda)) {
-        let pick = Math.random() * total;
-        for (const s of sources) {
-          pick -= s.hourlyRate;
-          if (pick <= 0) {
-            this.spawn(s, nowSec, limitingMag);
-            break;
+      const lambda = (total / 3600) * dt * Math.max(1, timeScale);
+      if (lambda > 0) {
+        const attempts = Math.min(3, Math.max(1, Math.ceil(lambda)));
+        const pEach = 1 - Math.exp(-lambda / attempts);
+        for (let a = 0; a < attempts; a++) {
+          if (Math.random() < pEach) {
+            let pick = Math.random() * total;
+            for (const s of sources) {
+              pick -= s.hourlyRate;
+              if (pick <= 0) {
+                this.spawn(s, nowSec, limitingMag);
+                break;
+              }
+            }
           }
         }
       }
@@ -605,28 +635,30 @@ export class MeteorLayer {
     for (let i = 0; i < MAX_METEORS; i++) {
       const m = this.pool[i];
       const b = i * 4;
-      if (!m.active) {
+      if (!m.active || nowSec < m.t0) {
         this.meta[b * 4] = this.meta[b * 4 + 4] = this.meta[b * 4 + 8] = this.meta[b * 4 + 12] = 0;
         continue;
       }
       const p = (nowSec - m.t0) / m.dur;
       const after = Math.max(0, nowSec - (m.t0 + m.dur));
-      if (after > 0.28 || !enabled) {
+      if (after > m.trainDur || !enabled) {
         m.active = false;
         this.meta[b * 4] = this.meta[b * 4 + 4] = this.meta[b * 4 + 8] = this.meta[b * 4 + 12] = 0;
         continue;
       }
       const headF = Math.min(1, p);
-      const tailF = Math.min(headF, Math.max(0, headF - m.trail) + after * 1.8);
+      const tailRetract = m.fireball ? after * 0.22 : after * 1.8;
+      const tailF = Math.min(headF, Math.max(0, headF - m.trail) + tailRetract);
       const angle = m.start.angleTo(m.end);
       const H = this.tmpA.copy(m.start).applyAxisAngle(this.axisOf(m), angle * headF).multiplyScalar(METEOR_R);
       const T = this.tmpB.copy(m.start).applyAxisAngle(this.axisOf(m), angle * tailF).multiplyScalar(METEOR_R);
       const dirv = this.tmpD.copy(H).sub(T);
       const len = Math.max(1e-3, dirv.length());
       dirv.divideScalar(len);
-      const w = METEOR_R * Math.tan(widthRad * (0.6 + 0.8 * Math.min(1, m.bright)));
+      const widthBoost = m.fireball ? 1.35 : 1.0;
+      const w = METEOR_R * Math.tan(widthRad * (0.6 + 0.8 * Math.min(1.4, m.bright)) * widthBoost);
       const Wv = this.tmpW.crossVectors(H, dirv).normalize().multiplyScalar(w);
-      const headExt = w * 2.2;
+      const headExt = w * (m.fireball ? 2.8 : 2.2);
       const Hx = this.tmpH.copy(H).addScaledVector(dirv, headExt);
       const e = headExt / len;
       this.pos.set([T.x - Wv.x, T.y - Wv.y, T.z - Wv.z], b * 3);
@@ -634,8 +666,13 @@ export class MeteorLayer {
       this.pos.set([Hx.x + Wv.x, Hx.y + Wv.y, Hx.z + Wv.z], (b + 2) * 3);
       this.pos.set([Hx.x - Wv.x, Hx.y - Wv.y, Hx.z - Wv.z], (b + 3) * 3);
       this.along[b + 2] = this.along[b + 3] = 1 + e;
-      // Light curve: quick rise, plateau, terminal flare for bright ones, then a short-lived train
-      const life = p < 1 ? Math.pow(Math.sin(Math.PI * Math.min(1, p * 0.92 + 0.08)), 0.55) * (1 + 0.6 * m.bright * Math.exp(-Math.pow((p - 0.85) / 0.08, 2))) : 0.35 * (1 - after / 0.28);
+      // Light curve: quick rise, terminal flare for bright fireballs, then persistent ionized train
+      const afterFrac = after / m.trainDur;
+      const life =
+        p < 1
+          ? Math.pow(Math.sin(Math.PI * Math.min(1, p * 0.92 + 0.08)), 0.55) *
+            (1 + (m.fireball ? 1.1 : 0.6) * m.bright * Math.exp(-Math.pow((p - 0.84) / 0.08, 2)))
+          : (m.fireball ? 0.52 : 0.35) * Math.pow(Math.max(0, 1 - afterFrac), m.fireball ? 1.55 : 1.0);
       const alpha = life * m.bright * darkness;
       for (let k = 0; k < 4; k++) this.meta.set([alpha, m.speed, e, m.bright], (b + k) * 4);
     }
