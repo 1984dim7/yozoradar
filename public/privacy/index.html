@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Yozoradar プライバシーポリシー / Privacy Policy</title>
+<meta name="robots" content="index,follow">
+<style>
+  :root { --bg:#060d1a; --fg:#dbe6f3; --muted:#8fa3bb; --accent:#5eead4; --line:#1c2c44; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f7f9fc; --fg:#132033; --muted:#55657a; --accent:#0e7f86; --line:#d9e1ec; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.75 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 48px 16px 80px; }
+  h1 { font-size: 1.6rem; line-height:1.3; margin: 0 0 4px; }
+  h2 { font-size: 1.15rem; margin: 2.2em 0 .4em; color: var(--accent); }
+  p, li { color: var(--fg); }
+  .meta { color: var(--muted); font-size: .9rem; margin-bottom: 2em; }
+  ul { padding-left: 1.2em; }
+  table { width:100%; border-collapse: collapse; font-size:.92rem; margin: .6em 0; }
+  th, td { text-align:left; vertical-align: top; padding: 8px 6px; border-bottom:1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  a { color: var(--accent); }
+  hr { border:0; border-top:1px solid var(--line); margin: 56px 0; }
+  nav a { margin-right: 1em; }
+</style>
+</head>
+<body>
+<main>
+<nav class="meta"><a href="#ja">日本語</a><a href="#en">English</a></nav>
+
+<section id="ja" lang="ja">
+<h1>Yozoradar プライバシーポリシー</h1>
+<p class="meta">制定日・最終更新日: 2026年11月29日</p>
+
+<p>Yozoradar(以下「本アプリ」)は、末兼慧人(以下「開発者」)が提供する星空・夕焼けの3D予報アプリです。本ポリシーは、iOSアプリ版およびWeb版(https://dim7.jp/yozoradar/)における情報の取り扱いを説明します。</p>
+
+<h2>1. 開発者が収集する情報</h2>
+<p>開発者は、氏名・メールアドレスなどの個人を特定できる情報を収集しません。アカウント登録もありません。本アプリには広告、アクセス解析、クラッシュレポートのSDKは組み込まれておらず、開発者のサーバーに利用状況や位置情報が送られることはありません。</p>
+
+<h2>2. 位置情報</h2>
+<p>「現在地を使う」を押した場合に限り、端末の位置情報(緯度・経度)を取得します。取得した位置、または地図や検索で選んだ地点の座標は、その場所の空を計算するために、下記の外部サービスへのリクエストに含めて送信されます。位置情報は端末の外で保存・蓄積されず、本人と結び付けられることもなく、トラッキングにも使いません。位置情報の利用は、iOSの「設定」アプリからいつでも取り消せます。</p>
+
+<h2>3. 利用する外部サービス</h2>
+<p>空・雲・地形・建物を表示するため、本アプリは以下のサービスに、選択した地点の座標(または座標から決まる地図タイルの番号)を送ります。各サービスは通常の通信と同様にIPアドレスを受け取ります。各サービスでの取り扱いは、それぞれのプライバシーポリシーに従います。</p>
+<table>
+<tr><th>サービス</th><th>用途</th></tr>
+<tr><td>Open-Meteo</td><td>天気・雲の予報、地名検索</td></tr>
+<tr><td>Amazon Web Services(Terrain Tiles)</td><td>地形の標高データ</td></tr>
+<tr><td>OpenStreetMap Overpass API</td><td>周辺の建物・道路の形状</td></tr>
+<tr><td>Project PLATEAU(国土交通省)</td><td>日本国内の3D都市モデル</td></tr>
+<tr><td>CARTO</td><td>地図の背景タイル</td></tr>
+<tr><td>NASA GIBS / RainViewer</td><td>衛星雲画像・雨雲レーダーの重ね表示(オンにしたときのみ)</td></tr>
+</table>
+<p>アプリ内の「Windy」「Zoom Earth」「NASA Worldview」などのリンクを開くと、外部サイトがSafariで表示されます。それらのサイトでの情報の扱いは各サイトのポリシーに従います。</p>
+
+<h2>4. 端末内に保存する情報</h2>
+<p>ヘルプを表示済みかどうかなど、アプリの表示設定を端末内に保存します。これらが端末の外に送られることはありません。アプリを削除すると消去されます。</p>
+<p>Web版のみ、AIエージェント機能で利用者自身が入力したAIサービスのAPIキーをブラウザ内(localStorage)に保存し、利用者が選んだAIサービスへ直接送信します。iOSアプリ版にはこの機能はありません。</p>
+
+<h2>5. 子どものプライバシー</h2>
+<p>本アプリは、年齢を問わず個人情報を収集しません。</p>
+
+<h2>6. ポリシーの変更</h2>
+<p>本ポリシーを変更する場合は、このページで告知し、最終更新日を更新します。</p>
+
+<h2>7. お問い合わせ</h2>
+<p>本ポリシーに関するお問い合わせは、<a href="https://github.com/1984dim7/yozoradar/issues">GitHubのIssue</a>からお願いします。</p>
+</section>
+
+<hr>
+
+<section id="en" lang="en">
+<h1>Yozoradar Privacy Policy</h1>
+<p class="meta">Effective and last updated: November 29, 2026</p>
+
+<p>Yozoradar ("the app") is a 3D stargazing and sunset forecast app provided by Keito Suekane ("the developer"). This policy covers the iOS app and the web version (https://dim7.jp/yozoradar/).</p>
+
+<h2>1. Information the developer collects</h2>
+<p>The developer does not collect personally identifiable information such as your name or email address, and there are no accounts. The app contains no advertising, analytics or crash-reporting SDKs, and no usage data or location is sent to servers operated by the developer.</p>
+
+<h2>2. Location</h2>
+<p>The app reads your device location (latitude and longitude) only when you tap "Use my location". That location, or a place you pick on the map or by search, is included in requests to the third-party services listed below so the app can compute the sky for that place. Location is not stored off your device, is not linked to your identity, and is not used for tracking. You can revoke location access at any time in the iOS Settings app.</p>
+
+<h2>3. Third-party services</h2>
+<p>To draw the sky, clouds, terrain and buildings, the app sends the coordinates of the selected place (or the map tile numbers derived from them) to the services below. Like any network request, they also receive your IP address. Their handling of data is governed by their own privacy policies.</p>
+<table>
+<tr><th>Service</th><th>Purpose</th></tr>
+<tr><td>Open-Meteo</td><td>Weather and cloud forecasts, place search</td></tr>
+<tr><td>Amazon Web Services (Terrain Tiles)</td><td>Terrain elevation</td></tr>
+<tr><td>OpenStreetMap Overpass API</td><td>Nearby building and road shapes</td></tr>
+<tr><td>Project PLATEAU (MLIT, Japan)</td><td>3D city models in Japan</td></tr>
+<tr><td>CARTO</td><td>Base map tiles</td></tr>
+<tr><td>NASA GIBS / RainViewer</td><td>Satellite cloud and radar overlays (only when turned on)</td></tr>
+</table>
+<p>Links such as Windy, Zoom Earth and NASA Worldview open the external website in Safari; those sites follow their own policies.</p>
+
+<h2>4. Data stored on your device</h2>
+<p>The app stores display preferences, such as whether you have seen the help screen, on your device only. They are deleted when you delete the app.</p>
+<p>In the web version only, the AI agent feature stores an API key you enter yourself in your browser (localStorage) and sends requests directly to the AI provider you choose. The iOS app does not include this feature.</p>
+
+<h2>5. Children's privacy</h2>
+<p>The app does not collect personal information from anyone, including children.</p>
+
+<h2>6. Changes</h2>
+<p>If this policy changes, the update will be posted on this page with a new date.</p>
+
+<h2>7. Contact</h2>
+<p>For questions about this policy, please open an <a href="https://github.com/1984dim7/yozoradar/issues">issue on GitHub</a>.</p>
+</section>
+</main>
+</body>
+</html>
